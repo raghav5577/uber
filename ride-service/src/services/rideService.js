@@ -4,6 +4,8 @@ const driverModel = require('../models/driverModel');
 const matchingClient = require('../clients/matchingClient');
 const AppError = require('../utils/AppError');
 const notify = require('../utils/notify');
+const rabbitmq = require('../config/rabbitmq');
+// Rider requests the ride (fare-estimated -> requested)
 // Rider requests the ride (fare-estimated -> requested)
 async function requestRide(riderId, fareId) {
     const ride = await rideModel.markRequested(fareId, riderId);
@@ -11,10 +13,16 @@ async function requestRide(riderId, fareId) {
         throw new AppError(409, 'fare not found, not yours, or already requested');
     }
 
-    // Trigger matching-service asynchronously in the background
-    matchingClient.startMatch(ride.id).catch((err) => {
-        console.error('[ride-service] matching call failed:', err.message);
-    });
+    // 1. Asynchronous Decoupled Dispatch: Publish event to RabbitMQ queue
+    const published = await rabbitmq.publishRideRequested(ride.id);
+
+    // 2. Resilient Fallback: If message broker is unavailable, fallback to direct HTTP
+    if (!published) {
+        console.log('[ride-service] RabbitMQ broker unavailable, falling back to direct HTTP matching call');
+        matchingClient.startMatch(ride.id).catch((err) => {
+            console.error('[ride-service] HTTP matching call failed:', err.message);
+        });
+    }
 
     return ride;
 }
@@ -45,7 +53,9 @@ async function accept(rideId, driverId) {
     if (!ride) {
         throw new AppError(409, 'ride is not currently offered to you');
     }
+    // Push real-time event to rider and release offer lock
     notify(ride.rider_id, 'RIDE_ACCEPTED', { rideId, driverId });
+    notify.releaseDriverOffer(driverId);
     return ride;
 }
 
@@ -69,6 +79,7 @@ async function complete(rideId, driverId) {
 
     await driverModel.setStatus(driverId, 'available');
     notify(ride.rider_id, 'RIDE_COMPLETED', { rideId, driverId, fare: Number(ride.fare) });
+    notify.releaseDriverOffer(driverId);
     return ride;
 }
 

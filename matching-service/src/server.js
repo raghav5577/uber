@@ -1,7 +1,10 @@
 // Automatically load root .env if running locally outside Docker
 try {
   process.loadEnvFile('../.env');
-} catch (_) {}
+} catch (_) { }
+
+const { startConsumer } = require('./config/rabbitmq');
+startConsumer();
 
 const app = require('./app');
 

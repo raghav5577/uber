@@ -26,4 +26,13 @@ async function notify(userId, type, data = {}) {
     }
 }
 
+async function releaseDriverOffer(driverId) {
+    try {
+        const client = getRedis();
+        await client.del(`driver:${driverId}:offer`);
+    } catch (_) {}
+}
+
 module.exports = notify;
+module.exports.notify = notify;
+module.exports.releaseDriverOffer = releaseDriverOffer;

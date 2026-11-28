@@ -53,12 +53,14 @@ A distributed ride-hailing microservices backend simulating the core architectur
 | **Ride Service** | `3001` | PostgreSQL (Supabase) | Source of truth for relational records, OSRM real-road fare estimates (`POST /fare`), ride requests (`POST /rides`), ride state machine (`requested` -> `accepted` -> `completed`), driver status. | **Completed & Verified** |
 | **Matching Service** | `3002` | Redis 7 | Dispatches 15-second driver offers, enforces atomic locks (`EX 15 NX`), tracks declines, and cascades through expanding search radii (`[2km, 5km, 10km]`). | **Completed & Verified** |
 | **Location Service** | `3003` | Redis 7 | Ingests driver GPS telemetry (`POST /drivers/location`), manages 30s heartbeat TTL, provides radius-based driver searches (`GET /internal/drivers/nearby`). | **Completed & Verified** |
+| **RabbitMQ** | `5672` (AMQP), `15672` (UI) | None | Asynchronous message broker providing durable task queueing (`ride.match.queue`) and fair load distribution between Ride and Matching services. | **Completed & Verified** |
 
 ---
 
 ## Tech Stack
 * **Runtime**: Node.js (Express 5 natively handling async rejections)
 * **Ingress & Load Balancer**: Nginx Alpine (`upstream` round-robin connection pool)
+* **Message Broker**: RabbitMQ 3 Management Alpine (Durable AMQP queueing & prefetch)
 * **Mapping Engine**: OSRM (Open Source Routing Machine) turn-by-turn road routing + Google Maps Distance Matrix adapter + Haversine fallback
 * **In-Memory Store**: Redis 7 Alpine (`GEOADD`, `GEOSEARCH`, TTL heartbeats, atomic locks `SET ... EX 15 NX`)
 * **Relational Database**: PostgreSQL 16 (Hosted on Supabase over SSL with connection pooling)
@@ -101,3 +103,22 @@ cd gateway; node src/server.js
 # 3. Run automated test
 .\scripts\test-gateway.ps1 http://localhost:3000
 ```
+
+---
+
+## Interactive Frontend Application (Port 5173)
+
+A high-fidelity, real-time Uber web application built with React, Vite, Tailwind CSS, Leaflet, and WebSockets.
+
+### Features
+- **Split-Screen Live Demo Mode**: View Rider and Driver applications side-by-side in one window to watch ride request dispatching, the 15-second animated driver offer countdown, and vehicle tracking happen in real time.
+- **Rider Experience**: Delhi-NCR landmark presets, turn-by-turn route polyline via OSRM, vehicle tier selection (**Uber Go**, **Premier**, **Uber Auto**), animated radar sonar search, matched driver card with 4-digit PIN OTP, live GPS vehicle tracking, and itemized receipt modal with ratings and tips.
+- **Driver Partner Experience**: Online/offline toggle, simulated GPS telemetry (`POST /drivers/location`), 15-second radial countdown offer sheet with audio alert, turn-by-turn navigation state machine, and trip completion wallet payout.
+- **WebSocket Synchronization**: Bidirectional real-time events streamed via `ws://localhost/ws`.
+
+### Running the Frontend
+```powershell
+cd frontend
+npm run dev
+```
+Open **[http://localhost:5173](http://localhost:5173)** in your browser.
