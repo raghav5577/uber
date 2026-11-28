@@ -1,6 +1,6 @@
 const { WebSocketServer } = require('ws');
 const jwt = require('jsonwebtoken');
-const { subscriber } = require('../config/redis');
+const { publisher, subscriber } = require('../config/redis');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-jwt-secret-change-me';
 
@@ -56,13 +56,149 @@ function initWebSocketServer(httpServer) {
             data: { userId, role, message: 'Real-time WebSocket connected successfully' }
         }));
 
-        // Allow client to join ride-specific room (e.g. for live GPS tracking)
-        ws.on('message', (raw) => {
+        // Allow client to join ride-specific room or publish real-time events
+        ws.on('message', async (raw) => {
             try {
                 const msg = JSON.parse(raw);
                 if (msg.action === 'SUBSCRIBE_RIDE' && msg.rideId) {
                     subscriber.subscribe(`ride:${msg.rideId}`).catch(console.error);
                     ws.send(JSON.stringify({ type: 'SUBSCRIBED', rideId: msg.rideId }));
+                }
+
+                // Chat message exchange between rider and driver
+                if (msg.type === 'CHAT_MESSAGE') {
+                    const { targetId, rideId } = msg;
+                    const eventPayload = {
+                        type: 'CHAT_MESSAGE',
+                        rideId,
+                        fromRole: msg.fromRole || role,
+                        senderId: userId,
+                        senderName: msg.senderName || (role === 'rider' ? 'Rider' : 'Driver'),
+                        targetId,
+                        text: msg.text,
+                        timestamp: msg.timestamp || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                    };
+                    const jsonPayload = JSON.stringify(eventPayload);
+
+                    if (targetId) {
+                        await publisher.publish(`user:${targetId}`, jsonPayload).catch(() => {});
+                        if (userSockets.has(targetId)) {
+                            for (const targetWs of userSockets.get(targetId)) {
+                                if (targetWs.readyState === ws.OPEN) {
+                                    targetWs.send(jsonPayload);
+                                }
+                            }
+                        }
+                    }
+
+                    if (rideId) {
+                        await publisher.publish(`ride:${rideId}`, jsonPayload).catch(() => {});
+                    }
+                }
+
+                // In-App Call Signaling: Initiate Call
+                if (msg.type === 'CALL_INITIATE') {
+                    const { targetId, rideId } = msg;
+                    const callPayload = JSON.stringify({
+                        type: 'INCOMING_CALL',
+                        rideId,
+                        callerId: userId,
+                        callerRole: msg.callerRole || role,
+                        callerName: msg.callerName || (role === 'rider' ? 'Rider' : 'Driver'),
+                        callerPhone: msg.callerPhone || '+91 98100 11223',
+                        callerVehicle: msg.callerVehicle || '',
+                        targetId
+                    });
+
+                    if (targetId) {
+                        await publisher.publish(`user:${targetId}`, callPayload).catch(() => {});
+                        if (userSockets.has(targetId)) {
+                            for (const targetWs of userSockets.get(targetId)) {
+                                if (targetWs.readyState === ws.OPEN) {
+                                    targetWs.send(callPayload);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // In-App Call Signaling: Accept Call
+                if (msg.type === 'CALL_ACCEPT') {
+                    const { targetId, rideId } = msg;
+                    const acceptPayload = JSON.stringify({
+                        type: 'CALL_CONNECTED',
+                        rideId,
+                        acceptedBy: userId,
+                        targetId
+                    });
+
+                    if (targetId) {
+                        await publisher.publish(`user:${targetId}`, acceptPayload).catch(() => {});
+                        if (userSockets.has(targetId)) {
+                            for (const targetWs of userSockets.get(targetId)) {
+                                if (targetWs.readyState === ws.OPEN) {
+                                    targetWs.send(acceptPayload);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // In-App Call Signaling: End or Decline Call
+                if (msg.type === 'CALL_END' || msg.type === 'CALL_DECLINE') {
+                    const { targetId, rideId } = msg;
+                    const endPayload = JSON.stringify({
+                        type: 'CALL_ENDED',
+                        rideId,
+                        endedBy: userId,
+                        reason: msg.type === 'CALL_DECLINE' ? 'declined' : 'completed',
+                        targetId
+                    });
+
+                    if (targetId) {
+                        await publisher.publish(`user:${targetId}`, endPayload).catch(() => {});
+                        if (userSockets.has(targetId)) {
+                            for (const targetWs of userSockets.get(targetId)) {
+                                if (targetWs.readyState === ws.OPEN) {
+                                    targetWs.send(endPayload);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Driver starts ride via OTP verification
+                if (msg.type === 'START_RIDE' || msg.type === 'TRIP_STARTED' || msg.action === 'START_RIDE') {
+                    const targetRiderId = msg.riderId || msg.data?.riderId || msg.data?.rider_id;
+                    const rideId = msg.rideId || msg.data?.rideId || msg.data?.id;
+                    const eventPayload = {
+                        type: 'TRIP_STARTED',
+                        data: {
+                            ...(msg.data || {}),
+                            status: 'in_progress',
+                            driverId: userId,
+                            rideId: rideId,
+                            timestamp: new Date().toISOString()
+                        }
+                    };
+                    const jsonPayload = JSON.stringify(eventPayload);
+
+                    if (targetRiderId) {
+                        await publisher.publish(`user:${targetRiderId}`, jsonPayload).catch(console.error);
+                    }
+                    if (rideId) {
+                        await publisher.publish(`ride:${rideId}`, jsonPayload).catch(console.error);
+                    }
+
+                    // Directly deliver to connected rider WebSocket(s) in this instance
+                    if (targetRiderId && userSockets.has(targetRiderId)) {
+                        const rSockets = userSockets.get(targetRiderId);
+                        for (const rws of rSockets) {
+                            if (rws.readyState === ws.OPEN) {
+                                rws.send(jsonPayload);
+                            }
+                        }
+                    }
                 }
             } catch (_) { }
         });
