@@ -200,6 +200,69 @@ function initWebSocketServer(httpServer) {
                         }
                     }
                 }
+
+                // Driver completes ride
+                if (msg.type === 'RIDE_COMPLETED') {
+                    const targetRiderId = msg.riderId || msg.data?.riderId || msg.data?.rider_id;
+                    const rideId = msg.rideId || msg.data?.rideId || msg.data?.id;
+                    const eventPayload = {
+                        type: 'RIDE_COMPLETED',
+                        data: {
+                            ...(msg.data || {}),
+                            status: 'completed',
+                            driverId: userId,
+                            rideId: rideId,
+                            fare: msg.fare || msg.data?.fare,
+                            timestamp: new Date().toISOString()
+                        }
+                    };
+                    const jsonPayload = JSON.stringify(eventPayload);
+
+                    if (targetRiderId) {
+                        await publisher.publish(`user:${targetRiderId}`, jsonPayload).catch(() => {});
+                        if (userSockets.has(targetRiderId)) {
+                            for (const rws of userSockets.get(targetRiderId)) {
+                                if (rws.readyState === ws.OPEN) {
+                                    rws.send(jsonPayload);
+                                }
+                            }
+                        }
+                    }
+                    if (rideId) {
+                        await publisher.publish(`ride:${rideId}`, jsonPayload).catch(() => {});
+                    }
+                }
+
+                // Driver accepts ride
+                if (msg.type === 'RIDE_ACCEPTED' || msg.type === 'RIDE_OFFER_ACCEPTED') {
+                    const targetRiderId = msg.riderId || msg.data?.riderId || msg.data?.rider_id;
+                    const rideId = msg.rideId || msg.data?.rideId || msg.data?.id;
+                    const eventPayload = {
+                        type: 'RIDE_ACCEPTED',
+                        data: {
+                            ...(msg.data || {}),
+                            status: 'accepted',
+                            driverId: userId,
+                            rideId: rideId,
+                            timestamp: new Date().toISOString()
+                        }
+                    };
+                    const jsonPayload = JSON.stringify(eventPayload);
+
+                    if (targetRiderId) {
+                        await publisher.publish(`user:${targetRiderId}`, jsonPayload).catch(() => {});
+                        if (userSockets.has(targetRiderId)) {
+                            for (const rws of userSockets.get(targetRiderId)) {
+                                if (rws.readyState === ws.OPEN) {
+                                    rws.send(jsonPayload);
+                                }
+                            }
+                        }
+                    }
+                    if (rideId) {
+                        await publisher.publish(`ride:${rideId}`, jsonPayload).catch(() => {});
+                    }
+                }
             } catch (_) { }
         });
 

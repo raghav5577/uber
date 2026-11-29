@@ -883,6 +883,7 @@ export default function RiderView({
     initialTrip?.status === 'in_progress' || initialTrip?.status === 'completed'
   );
   const hasCompletedTriggeredRef = useRef(initialTrip?.status === 'completed');
+  const completedTripIdRef = useRef(initialTrip?.status === 'completed' ? (initialTrip.id || 'completed') : null);
   const seenRemoteTripIdRef = useRef(null);
   const lastAcceptedChimeIdRef = useRef(null);
   const lastArrivedChimeIdRef = useRef(null);
@@ -1394,11 +1395,20 @@ export default function RiderView({
         return;
       }
 
+      const tripId = compData?.id || compData?.rideId || prevRide?.id;
+
+      // Strict Idempotency: Prevent responding multiple times when the trip is over
+      if (tripId && completedTripIdRef.current === tripId && hasCompletedTriggeredRef.current) {
+        return;
+      }
+      if (tripId) {
+        completedTripIdRef.current = tripId;
+      }
+
       const resolvedDriver =
         resolveDriverInfo(compData) || resolveDriverInfo(prevRide) || driverInfoRef.current;
       const finalFare =
         Number(compData?.fare) || Number(prevRide?.fare) || calculatedFareRef.current || 150;
-      const tripId = compData?.id || compData?.rideId || prevRide?.id;
       const mergedCompleted = {
         ...(prevRide || {}),
         ...(compData || {}),
@@ -2193,13 +2203,15 @@ export default function RiderView({
     if (arrivalIntervalRef.current) clearInterval(arrivalIntervalRef.current);
     if (tripIntervalRef.current) clearInterval(tripIntervalRef.current);
 
-    if (currentRide?.id) {
-      deleteRemoteActiveTrip(currentRide.id).catch(() => {});
+    const tripIdToClear = currentRide?.id || completedTripIdRef.current;
+    if (tripIdToClear) {
+      deleteRemoteActiveTrip(tripIdToClear).catch(() => {});
     }
 
     saveActiveTrip(null, currentRide?.riderId || activeRider?.id, false);
     hasTriggeredRideStartedRef.current = false;
     hasCompletedTriggeredRef.current = false;
+    completedTripIdRef.current = null;
     seenRemoteTripIdRef.current = null;
     lastAcceptedChimeIdRef.current = null;
     lastArrivedChimeIdRef.current = null;
