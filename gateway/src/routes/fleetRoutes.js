@@ -14,4 +14,10 @@ router.post('/drivers/:id/credit-trip', jsonParser, ctrl.creditTrip);
 router.get('/riders', ctrl.getAllRiders);
 router.patch('/riders/:id', jsonParser, ctrl.updateRider);
 
+// Cross-Device Active Trips Persistence
+router.get('/active-trips', ctrl.getAllActiveTrips);
+router.post('/active-trips', jsonParser, ctrl.saveActiveTrip);
+router.patch('/active-trips/:id', jsonParser, ctrl.updateActiveTrip);
+router.delete('/active-trips/:id', ctrl.clearActiveTrip);
+
 module.exports = router;

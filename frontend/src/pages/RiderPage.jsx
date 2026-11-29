@@ -3,7 +3,7 @@ import { useSearchParams, Link, useNavigate } from 'react-router-dom';
 import RiderView from '../components/RiderView';
 import { getCurrentRider, saveActiveTrip, getActiveTrip, addRideToHistory } from '../services/auth';
 import { FLEET_DRIVERS, getDriverForTier, getDriversForTier } from '../constants/fleet';
-import { getAuthToken } from '../services/api';
+import { getAuthToken, fetchRemoteActiveTrips } from '../services/api';
 
 export default function RiderPage() {
   const navigate = useNavigate();
@@ -39,6 +39,39 @@ export default function RiderPage() {
     }
     initToken();
   }, [currentRider?.id]);
+
+  useEffect(() => {
+    let isMounted = true;
+    const syncRemoteTrips = async () => {
+      try {
+        const remoteTrips = await fetchRemoteActiveTrips();
+        if (!isMounted || !Array.isArray(remoteTrips)) return;
+
+        const raw = localStorage.getItem('uber_active_trips_map');
+        const map = raw ? JSON.parse(raw) : {};
+        let changed = false;
+
+        remoteTrips.forEach((rt) => {
+          if (rt?.id && JSON.stringify(map[rt.id]) !== JSON.stringify(rt)) {
+            map[rt.id] = rt;
+            changed = true;
+          }
+        });
+
+        if (changed) {
+          localStorage.setItem('uber_active_trips_map', JSON.stringify(map));
+          window.dispatchEvent(new CustomEvent('uber_trip_updated'));
+        }
+      } catch (_) {}
+    };
+
+    syncRemoteTrips();
+    const interval = setInterval(syncRemoteTrips, 2000);
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+    };
+  }, []);
 
   useEffect(() => {
     const handleTripUpdate = (e) => {

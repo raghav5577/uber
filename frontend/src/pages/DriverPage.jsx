@@ -40,7 +40,8 @@ import {
   createRideWebSocket,
   fetchDbFleetDrivers,
   updateDbDriver,
-  creditDriverTripEarnings
+  creditDriverTripEarnings,
+  fetchRemoteActiveTrips
 } from '../services/api';
 import ActiveCallModal from '../components/ActiveCallModal';
 import ActiveChatModal from '../components/ActiveChatModal';
@@ -259,10 +260,44 @@ export default function DriverPage() {
     };
   }, [selectedDriverId]);
 
-  // Sync active trip from storage/events with strict driver isolation
+  // Poll remote active trips from Supabase database across devices (Mobile Phone <-> Laptop)
+  useEffect(() => {
+    let isMounted = true;
+    const syncRemoteTrips = async () => {
+      try {
+        const remoteTrips = await fetchRemoteActiveTrips();
+        if (!isMounted || !Array.isArray(remoteTrips)) return;
+
+        const raw = localStorage.getItem('uber_active_trips_map');
+        const map = raw ? JSON.parse(raw) : {};
+        let changed = false;
+
+        remoteTrips.forEach((rt) => {
+          if (rt?.id && JSON.stringify(map[rt.id]) !== JSON.stringify(rt)) {
+            map[rt.id] = rt;
+            changed = true;
+          }
+        });
+
+        if (changed) {
+          localStorage.setItem('uber_active_trips_map', JSON.stringify(map));
+          window.dispatchEvent(new CustomEvent('uber_trip_updated'));
+        }
+      } catch (_) {}
+    };
+
+    syncRemoteTrips();
+    const interval = setInterval(syncRemoteTrips, 2000);
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+    };
+  }, []);
+
+  // Sync active trip from storage/events with fleet driver dispatch
   useEffect(() => {
     const checkTrip = () => {
-      // 1. STRICT DRIVER PRIVACY: Check if this specific driver is assigned to a trip
+      // 1. Check if this specific driver is assigned to a trip
       const myTrip = getActiveTrip(selectedDriverId);
 
       if (myTrip) {
@@ -277,7 +312,7 @@ export default function DriverPage() {
 
       setActiveTrip(null);
 
-      // 2. Check if there is an unassigned incoming broadcast offer matching this driver's tier
+      // 2. Check if there is an unassigned incoming broadcast offer
       const all = getAllActiveTrips();
       const searching = all.find(
         (t) => (t.status === 'searching' || t.status === 'requested') && !t.driverId
@@ -291,6 +326,13 @@ export default function DriverPage() {
           searching.declinedDriverIds.includes(selectedDriverId);
 
         if (isDriverEligible && !isDeclined) {
+          setIncomingOffer(searching);
+        } else if (!isDeclined) {
+          // Auto-focus the eligible driver for this tier in Master Fleet Partner portal
+          if (compatibleDrivers.length > 0) {
+            setSelectedDriverId(compatibleDrivers[0].id);
+            setActiveFleetDriver(compatibleDrivers[0].id);
+          }
           setIncomingOffer(searching);
         } else {
           setIncomingOffer(null);

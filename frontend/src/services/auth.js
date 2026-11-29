@@ -1,6 +1,6 @@
 // Uber Authentication & Multi-Account Store
 import { FLEET_DRIVERS } from '../constants/fleet';
-import { API_BASE } from './api';
+import { API_BASE, syncRemoteActiveTrip, deleteRemoteActiveTrip } from './api';
 
 const RIDERS_STORAGE_KEY = 'uber_all_riders';
 const CURRENT_RIDER_KEY = 'uber_current_rider';
@@ -564,6 +564,13 @@ export function saveActiveTrip(trip, targetEntityId = null) {
   }
 
   window.dispatchEvent(new CustomEvent('uber_trip_updated', { detail: trip }));
+  try {
+    if (trip) {
+      syncRemoteActiveTrip(trip);
+    } else if (targetEntityId) {
+      deleteRemoteActiveTrip(targetEntityId);
+    }
+  } catch (_) {}
 }
 
 // --- Ride History APIs ---

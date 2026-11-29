@@ -383,3 +383,166 @@ exports.getAllUsers = async (req, res, next) => {
   }
 };
 
+/**
+ * GET /fleet/active-trips
+ * Returns all active trips across devices
+ */
+exports.getAllActiveTrips = async (req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT
+        id,
+        rider_id AS "riderId",
+        rider_name AS "riderName",
+        rider_phone AS "riderPhone",
+        rider_rating AS "riderRating",
+        driver_id AS "driverId",
+        driver_name AS "driverName",
+        tier,
+        fare,
+        otp,
+        pin,
+        status,
+        source,
+        destination,
+        route_coordinates AS "routeCoordinates",
+        car_position AS "carPosition",
+        created_at AS "createdAt",
+        updated_at AS "updatedAt"
+       FROM active_trips
+       WHERE status NOT IN ('completed', 'cancelled')
+         AND created_at > now() - INTERVAL '3 hours'
+       ORDER BY created_at DESC;`
+    );
+    res.json({ trips: rows });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * POST /fleet/active-trips
+ * Creates or updates an active trip across devices
+ */
+exports.saveActiveTrip = async (req, res, next) => {
+  try {
+    const trip = req.body || {};
+    if (!trip.id) {
+      throw new AppError(400, 'trip.id is required');
+    }
+
+    const { rows } = await pool.query(
+      `INSERT INTO active_trips (
+        id, rider_id, rider_name, rider_phone, rider_rating,
+        driver_id, driver_name, tier, fare, otp, pin, status,
+        source, destination, route_coordinates, car_position, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, now())
+      ON CONFLICT (id) DO UPDATE SET
+        driver_id = COALESCE(EXCLUDED.driver_id, active_trips.driver_id),
+        driver_name = COALESCE(EXCLUDED.driver_name, active_trips.driver_name),
+        status = EXCLUDED.status,
+        fare = EXCLUDED.fare,
+        otp = COALESCE(EXCLUDED.otp, active_trips.otp),
+        pin = COALESCE(EXCLUDED.pin, active_trips.pin),
+        car_position = COALESCE(EXCLUDED.car_position, active_trips.car_position),
+        updated_at = now()
+      RETURNING *;`,
+      [
+        trip.id,
+        trip.riderId || trip.rider_id || null,
+        trip.riderName || trip.rider_name || 'Rider',
+        trip.riderPhone || trip.rider_phone || null,
+        trip.riderRating || trip.rider_rating || '5.00 ★',
+        trip.driverId || trip.driver_id || null,
+        trip.driverName || trip.driver_name || null,
+        trip.tier || 'uber_go',
+        Number(trip.fare) || 0,
+        trip.otp || trip.pin || '1234',
+        trip.pin || trip.otp || '1234',
+        trip.status || 'searching',
+        JSON.stringify(trip.source || trip.pickup || {}),
+        JSON.stringify(trip.destination || trip.dropoff || {}),
+        JSON.stringify(trip.routeCoordinates || []),
+        trip.carPosition ? JSON.stringify(trip.carPosition) : null
+      ]
+    );
+
+    res.json({ success: true, trip: rows[0] });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * PATCH /fleet/active-trips/:id
+ * Partial update for active trip (e.g. status accepted, pin verified)
+ */
+exports.updateActiveTrip = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { status, driverId, driverName, carPosition, fare } = req.body || {};
+
+    const updates = [];
+    const values = [];
+    let idx = 1;
+
+    if (status) {
+      updates.push(`status = $${idx++}`);
+      values.push(status);
+    }
+    if (driverId) {
+      updates.push(`driver_id = $${idx++}`);
+      values.push(driverId);
+    }
+    if (driverName) {
+      updates.push(`driver_name = $${idx++}`);
+      values.push(driverName);
+    }
+    if (carPosition) {
+      updates.push(`car_position = $${idx++}`);
+      values.push(JSON.stringify(carPosition));
+    }
+    if (fare !== undefined) {
+      updates.push(`fare = $${idx++}`);
+      values.push(Number(fare));
+    }
+
+    if (updates.length === 0) {
+      return res.json({ message: 'No updates provided' });
+    }
+
+    updates.push(`updated_at = now()`);
+    values.push(id);
+
+    const query = `
+      UPDATE active_trips
+      SET ${updates.join(', ')}
+      WHERE id = $${idx}
+      RETURNING *;
+    `;
+
+    const { rows } = await pool.query(query, values);
+    if (rows.length === 0) {
+      throw new AppError(404, `Trip ${id} not found`);
+    }
+
+    res.json({ success: true, trip: rows[0] });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * DELETE /fleet/active-trips/:id
+ */
+exports.clearActiveTrip = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    await pool.query("UPDATE active_trips SET status = 'completed', updated_at = now() WHERE id = $1;", [id]);
+    res.json({ success: true });
+  } catch (err) {
+    next(err);
+  }
+};
+
+

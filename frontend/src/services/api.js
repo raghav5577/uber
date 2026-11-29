@@ -247,6 +247,49 @@ export async function updateDbDriver(driverId, updateFields) {
   }
 }
 
+// Cross-Device Active Trips Sync (Mobile Phone <-> Laptop)
+export async function fetchRemoteActiveTrips() {
+  try {
+    const res = await fetch(`${API_BASE}/fleet/active-trips`);
+    if (!res.ok) return [];
+    const data = await res.json();
+    return data.trips || [];
+  } catch {
+    return [];
+  }
+}
+
+export async function syncRemoteActiveTrip(trip) {
+  if (!trip?.id) return;
+  try {
+    await fetch(`${API_BASE}/fleet/active-trips`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(trip)
+    });
+  } catch (_) {}
+}
+
+export async function updateRemoteActiveTrip(id, fields) {
+  if (!id) return;
+  try {
+    await fetch(`${API_BASE}/fleet/active-trips/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(fields)
+    });
+  } catch (_) {}
+}
+
+export async function deleteRemoteActiveTrip(id) {
+  if (!id) return;
+  try {
+    await fetch(`${API_BASE}/fleet/active-trips/${id}`, {
+      method: 'DELETE'
+    });
+  } catch (_) {}
+}
+
 export async function fetchDbRiders() {
   try {
     const res = await fetch(`${API_BASE}/fleet/riders`);
