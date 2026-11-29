@@ -1595,11 +1595,11 @@ export default function RiderView({
     }
   }, [rideState, triggerTripCompletedUI]);
 
-  // Active 1000ms cross-device real-time sync loop whenever currentRide exists
+  // Active 1000ms cross-device real-time sync loop whenever currentRide or showCompletedModal exists
   useEffect(() => {
     if (
-      !currentRide ||
-      ['completed', 'cancelled', 'no-driver-found'].includes(currentRide.status)
+      (!currentRide && !showCompletedModal) ||
+      ['cancelled', 'no-driver-found'].includes(currentRide?.status)
     ) {
       return;
     }
@@ -1609,8 +1609,8 @@ export default function RiderView({
     const pollRemoteTrip = async () => {
       const activeRide = currentRideRef.current;
       if (
-        !activeRide ||
-        ['completed', 'cancelled', 'no-driver-found'].includes(activeRide.status)
+        (!activeRide && !showCompletedModal) ||
+        ['cancelled', 'no-driver-found'].includes(activeRide?.status)
       ) {
         return;
       }
@@ -1622,22 +1622,22 @@ export default function RiderView({
         }
 
         const latestLocal = currentRideRef.current;
-        if (!latestLocal || latestLocal.id !== activeRide.id) return;
+        const targetRiderId = activeRiderRef.current?.id || latestLocal?.riderId;
+        const currentTripId = latestLocal?.id || completedTripIdRef.current;
 
-        const targetRiderId = activeRiderRef.current?.id || latestLocal.riderId;
         const remoteTrip =
-          remoteTrips.find((rt) => rt?.id === latestLocal.id) ||
-          (targetRiderId &&
-          (latestLocal.status === 'searching' || latestLocal.status === 'requested')
+          (currentTripId ? remoteTrips.find((rt) => rt?.id === currentTripId) : null) ||
+          (targetRiderId
             ? remoteTrips.find(
                 (rt) =>
                   rt?.riderId === targetRiderId &&
-                  !['completed', 'cancelled', 'no-driver-found'].includes(rt.status)
+                  !['cancelled', 'no-driver-found'].includes(rt.status)
               )
             : null);
 
         if (!remoteTrip) {
           if (
+            latestLocal &&
             (latestLocal.status === 'searching' || latestLocal.status === 'requested') &&
             seenRemoteTripIdRef.current !== latestLocal.id &&
             Date.now() - (latestLocal.localSavedAt || 0) > 1500
@@ -1645,12 +1645,11 @@ export default function RiderView({
             const res = await syncRemoteActiveTrip(latestLocal);
             if (res?.trip?.id) seenRemoteTripIdRef.current = res.trip.id;
           } else if (
-            ['accepted', 'arrived', 'in_progress'].includes(latestLocal.status) &&
-            (seenRemoteTripIdRef.current === latestLocal.id || Date.now() - (latestLocal.localSavedAt || latestLocal.acceptedAt || 0) > 3000)
+            showCompletedModal ||
+            (latestLocal && ['accepted', 'arrived', 'in_progress', 'completed'].includes(latestLocal.status))
           ) {
-            // Driver completed the trip remotely: show arrival/receipt modal immediately!
-            saveActiveTrip(null, latestLocal.riderId || targetRiderId, false);
-            triggerTripCompletedUI(latestLocal);
+            // The trip was finished or cleared on another device: cleanly return to Welcome screen!
+            handleFinishAndReset();
           }
           return;
         }
@@ -2122,6 +2121,15 @@ export default function RiderView({
     window.addEventListener('uber_ride_completed', handleUberRideCompleted);
     return () => window.removeEventListener('uber_ride_completed', handleUberRideCompleted);
   }, [triggerTripCompletedUI, activeRider?.id]);
+
+  // Synchronized cross-device trip finished / reset listener
+  useEffect(() => {
+    const handleUberRideReset = () => {
+      handleFinishAndReset();
+    };
+    window.addEventListener('uber_ride_reset', handleUberRideReset);
+    return () => window.removeEventListener('uber_ride_reset', handleUberRideReset);
+  }, []);
 
   // Fast-Forward Trip (Simulate arrival or on-trip progress to 100%)
   const handleFastForwardTrip = useCallback(() => {

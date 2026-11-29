@@ -486,6 +486,16 @@ export function getActiveTrip(riderOrDriverId = null) {
     if (!all || all.length === 0) return null;
 
     const cleanPhone = (p) => (p || '').replace(/\D/g, '').slice(-10);
+    const currentRider = getCurrentRider();
+
+    const matchesRider = (t, rId, riderObj) => {
+      if (!t) return false;
+      if (rId && (t.riderId === rId || t.id === rId)) return true;
+      if (riderObj?.id && t.riderId === riderObj.id) return true;
+      if (riderObj?.email && t.riderEmail && t.riderEmail.toLowerCase() === riderObj.email.toLowerCase()) return true;
+      if (riderObj?.phone && t.riderPhone && cleanPhone(t.riderPhone) && cleanPhone(t.riderPhone) === cleanPhone(riderObj.phone)) return true;
+      return false;
+    };
 
     if (riderOrDriverId) {
       const isDriver = riderOrDriverId.startsWith('driver_') || riderOrDriverId.startsWith('fleet_');
@@ -494,20 +504,15 @@ export function getActiveTrip(riderOrDriverId = null) {
       }
       return all.find((t) => {
         if (!t || ['completed', 'cancelled', 'no-driver-found'].includes(t.status)) return false;
-        if (t.riderId === riderOrDriverId || t.id === riderOrDriverId) return true;
-        return false;
+        return matchesRider(t, riderOrDriverId, currentRider);
       }) || null;
     }
 
     // If no ID specified, infer from current rider
-    const currentRider = getCurrentRider();
     if (currentRider?.id) {
       return all.find((t) => {
         if (!t || ['completed', 'cancelled', 'no-driver-found'].includes(t.status)) return false;
-        if (t.riderId === currentRider.id) return true;
-        if (currentRider.email && t.riderEmail && t.riderEmail.toLowerCase() === currentRider.email.toLowerCase()) return true;
-        if (currentRider.phone && t.riderPhone && cleanPhone(t.riderPhone) && cleanPhone(t.riderPhone) === cleanPhone(currentRider.phone)) return true;
-        return false;
+        return matchesRider(t, currentRider.id, currentRider);
       }) || null;
     }
 
