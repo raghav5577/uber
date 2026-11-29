@@ -578,6 +578,7 @@ export default function RiderView({
 
   // Canonical active rider derived from selected profile or prop
   const activeRider = selectedRider || propActiveRider;
+  const currentRiderProfile = activeRider;
 
   // Helper to reliably resolve a location by name (from query params, presets, or local registry)
   const resolveLocationByName = (name) => {
@@ -2110,7 +2111,7 @@ export default function RiderView({
     };
     window.addEventListener('uber_ride_completed', handleUberRideCompleted);
     return () => window.removeEventListener('uber_ride_completed', handleUberRideCompleted);
-  }, [triggerTripCompletedUI, currentRiderProfile?.id]);
+  }, [triggerTripCompletedUI, activeRider?.id]);
 
   // Fast-Forward Trip (Simulate arrival or on-trip progress to 100%)
   const handleFastForwardTrip = useCallback(() => {

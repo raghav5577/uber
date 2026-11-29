@@ -450,7 +450,8 @@ export default function DriverPage() {
         }
 
         // Immediately surface any unassigned searching/requested offer and play alert chime
-        if (!activeTripRef.current) {
+        const isDriverFree = !activeTripRef.current || ['completed', 'cancelled', 'no-driver-found'].includes(activeTripRef.current.status);
+        if (isDriverFree && !showDriverCollectModalRef.current) {
           const unassigned = activeRemoteTrips.find(
             (t) => (t.status === 'searching' || t.status === 'requested') && !t.driverId
           );
@@ -469,7 +470,7 @@ export default function DriverPage() {
                 setSelectedDriverId(curDriverId);
                 setActiveFleetDriver(curDriverId);
               }
-              if (compatibleDrivers.some((d) => d.id === curDriverId)) {
+              if (compatibleDrivers.length === 0 || compatibleDrivers.some((d) => d.id === curDriverId) || !partnerAuthRef.current?.isSingleDriver) {
                 setIncomingOffer(enrichedOffer);
                 if (
                   !alertedOfferIdsRef.current.has(enrichedOffer.id) &&
@@ -855,12 +856,26 @@ export default function DriverPage() {
   };
 
   const handleDriverFinishSettlement = () => {
+    const finishedTripId = completedTripData?.id || activeTripRef.current?.id;
     setShowDriverCollectModal(false);
-    saveActiveTrip(null, completedTripData?.id || completedTripData?.riderId, false);
+    setCompletedTripData(null);
+    if (finishedTripId) {
+      deleteRemoteActiveTrip(finishedTripId).catch(() => {});
+      try {
+        const raw = localStorage.getItem('uber_active_trips_map');
+        if (raw) {
+          const map = JSON.parse(raw);
+          delete map[finishedTripId];
+          localStorage.setItem('uber_active_trips_map', JSON.stringify(map));
+        }
+      } catch (_) {}
+    }
+    saveActiveTrip(null, finishedTripId, true);
     handleResetTrip();
   };
 
   const handleResetTrip = () => {
+    activeTripRef.current = null;
     setActiveTrip(null);
     setIncomingOffer(null);
     saveActiveTrip(null, null, false);
@@ -1134,7 +1149,7 @@ export default function DriverPage() {
         {/* Right Column: Live Dispatch / Active Trip Workspace */}
         <div className="lg:col-span-8 space-y-4">
           {/* INCOMING OFFER MODAL / CARD (Only when Driver is Online & Available) */}
-          {incomingOffer && !activeTrip && isCurrentDriverOnline && (
+          {incomingOffer && (!activeTrip || ['completed', 'cancelled', 'no-driver-found'].includes(activeTrip.status)) && isCurrentDriverOnline && (
             (() => {
               const compatible = getDriversForTier(incomingOffer.tier);
               const declinedDrivers = Array.isArray(incomingOffer.declinedDriverIds)

@@ -18,6 +18,7 @@ export default function RiderPage() {
   const [sharedRide, setSharedRide] = useState(() => getActiveTrip(currentRider?.id));
   const currentRiderRef = useRef(currentRider);
   const sharedRideRef = useRef(sharedRide);
+  const dismissedTripIdsRef = useRef(new Set());
   currentRiderRef.current = currentRider;
   sharedRideRef.current = sharedRide;
 
@@ -116,7 +117,7 @@ export default function RiderPage() {
         const remoteIds = new Set(activeRemoteTrips.map((rt) => rt.id));
 
         remoteTrips.forEach((rt) => {
-          if (!rt?.id) return;
+          if (!rt?.id || dismissedTripIdsRef.current.has(rt.id)) return;
 
           if (['completed', 'cancelled', 'no-driver-found'].includes(rt.status)) {
             if (map[rt.id]) {
@@ -211,7 +212,7 @@ export default function RiderPage() {
         }
 
         const updatedForRider = getActiveTrip(currentRiderRef.current?.id);
-        if (updatedForRider) {
+        if (updatedForRider && !dismissedTripIdsRef.current.has(updatedForRider.id)) {
           if (!sharedRideRef.current || sharedRideRef.current.id !== updatedForRider.id || sharedRideRef.current.status !== updatedForRider.status) {
             setSharedRide(updatedForRider);
           }
@@ -235,9 +236,7 @@ export default function RiderPage() {
             }
           }
         } else {
-          if (sharedRideRef.current && sharedRideRef.current.status !== 'completed') {
-            setSharedRide(null);
-          }
+          setSharedRide(null);
         }
 
         if (changed) {
@@ -323,7 +322,11 @@ export default function RiderPage() {
   };
 
   const handleRideReset = () => {
-    saveActiveTrip(null, currentRider?.id, false);
+    if (sharedRideRef.current?.id) {
+      dismissedTripIdsRef.current.add(sharedRideRef.current.id);
+      deleteRemoteActiveTrip(sharedRideRef.current.id).catch(() => {});
+    }
+    saveActiveTrip(null, currentRider?.id, true);
     setSharedRide(null);
   };
 
