@@ -272,9 +272,16 @@ export default function DriverPage() {
         const map = raw ? JSON.parse(raw) : {};
         let changed = false;
 
+        const remoteIds = new Set(remoteTrips.map((rt) => rt.id));
         remoteTrips.forEach((rt) => {
           if (rt?.id && JSON.stringify(map[rt.id]) !== JSON.stringify(rt)) {
             map[rt.id] = rt;
+            changed = true;
+          }
+        });
+        Object.keys(map).forEach((id) => {
+          if (!remoteIds.has(id)) {
+            delete map[id];
             changed = true;
           }
         });
@@ -325,11 +332,8 @@ export default function DriverPage() {
           Array.isArray(searching.declinedDriverIds) &&
           searching.declinedDriverIds.includes(selectedDriverId);
 
-        if (isDriverEligible && !isDeclined) {
-          setIncomingOffer(searching);
-        } else if (!isDeclined) {
-          // Auto-focus the eligible driver for this tier in Master Fleet Partner portal
-          if (compatibleDrivers.length > 0) {
+        if (!isDeclined) {
+          if (!isDriverEligible && compatibleDrivers.length > 0) {
             setSelectedDriverId(compatibleDrivers[0].id);
             setActiveFleetDriver(compatibleDrivers[0].id);
           }
@@ -354,7 +358,7 @@ export default function DriverPage() {
     setPinInput('');
     setPinError('');
 
-    // Strictly load only this driver's trip or incoming offer
+    // Check if newly selected driver has an active assigned trip or incoming offer
     const myTrip = getActiveTrip(driverId);
     if (myTrip) {
       setActiveTrip(myTrip);
@@ -369,12 +373,10 @@ export default function DriverPage() {
     );
 
     if (searching) {
-      const compatible = getDriversForTier(searching.tier);
-      const isEligible = compatible.some((d) => d.id === driverId);
       const isDeclined =
         Array.isArray(searching.declinedDriverIds) &&
         searching.declinedDriverIds.includes(driverId);
-      setIncomingOffer(isEligible && !isDeclined ? searching : null);
+      setIncomingOffer(!isDeclined ? searching : null);
     } else {
       setIncomingOffer(null);
     }
@@ -394,20 +396,25 @@ export default function DriverPage() {
       return;
     }
 
+    const compatible = getDriversForTier(latest.tier);
+    const assignedDriver = compatible.some((d) => d.id === driverToUse?.id)
+      ? driverToUse
+      : (compatible[0] || driverToUse);
+
     const accepted = {
       ...latest,
       status: 'accepted',
       acceptedAt: Date.now(),
-      driver: driverToUse,
-      driverId: driverToUse.id,
-      driverName: driverToUse.name,
-      vehicle: driverToUse.vehicle,
-      plate: driverToUse.plate,
-      rating: driverToUse.rating,
-      phone: driverToUse.phone
+      driver: assignedDriver,
+      driverId: assignedDriver.id,
+      driverName: assignedDriver.name,
+      vehicle: assignedDriver.vehicle,
+      plate: assignedDriver.plate,
+      rating: assignedDriver.rating,
+      phone: assignedDriver.phone
     };
-    setSelectedDriverId(driverToUse.id);
-    setActiveFleetDriver(driverToUse.id);
+    setSelectedDriverId(assignedDriver.id);
+    setActiveFleetDriver(assignedDriver.id);
     setActiveTrip(accepted);
     saveActiveTrip(accepted, latest.riderId);
     setIncomingOffer(null);

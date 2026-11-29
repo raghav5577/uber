@@ -51,9 +51,16 @@ export default function RiderPage() {
         const map = raw ? JSON.parse(raw) : {};
         let changed = false;
 
+        const remoteIds = new Set(remoteTrips.map((rt) => rt.id));
         remoteTrips.forEach((rt) => {
           if (rt?.id && JSON.stringify(map[rt.id]) !== JSON.stringify(rt)) {
             map[rt.id] = rt;
+            changed = true;
+          }
+        });
+        Object.keys(map).forEach((id) => {
+          if (!remoteIds.has(id)) {
+            delete map[id];
             changed = true;
           }
         });

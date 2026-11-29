@@ -53,7 +53,9 @@ import {
   requestRide,
   getRideDetails,
   createRideWebSocket,
-  creditDriverTripEarnings
+  creditDriverTripEarnings,
+  syncRemoteActiveTrip,
+  deleteRemoteActiveTrip
 } from '../services/api';
 import { playRideStartedChime } from '../services/sound';
 import ActiveCallModal from './ActiveCallModal';
@@ -1258,6 +1260,18 @@ export default function RiderView({
     }
   }, [rideState]);
 
+  // Keep active searching ride broadcasted to remote database across devices
+  useEffect(() => {
+    if (!currentRide || (currentRide.status !== 'searching' && currentRide.status !== 'requested')) {
+      return;
+    }
+    syncRemoteActiveTrip(currentRide);
+    const interval = setInterval(() => {
+      syncRemoteActiveTrip(currentRide);
+    }, 2500);
+    return () => clearInterval(interval);
+  }, [currentRide?.id, currentRide?.status]);
+
   // Real-time synchronization of cross-tab ride started event
   useEffect(() => {
     const handleUberRideStarted = (e) => {
@@ -1471,6 +1485,7 @@ export default function RiderView({
       };
 
       setCurrentRide(activeRideObj);
+      saveActiveTrip(activeRideObj, activeRideObj.riderId);
       if (onRideCreated) onRideCreated(activeRideObj);
     } catch (err) {
       console.warn('[RiderView requestRide Warning]', err);
@@ -1490,12 +1505,13 @@ export default function RiderView({
         driverId: null,
         driverName: null,
         compatibleDriverIds: compatibleDrivers.map((d) => d.id),
-        riderName: selectedRider?.name || 'Rider',
-        riderId: selectedRider?.id || 'rider_user',
-        riderPhone: selectedRider?.phone || '',
-        riderRating: selectedRider?.rating || '5.00 ★'
+        riderName: selectedRider?.name || currentRiderProfile?.name || 'Rider',
+        riderId: selectedRider?.id || currentRiderProfile?.id || 'rider_user',
+        riderPhone: selectedRider?.phone || currentRiderProfile?.phone || '',
+        riderRating: selectedRider?.rating || currentRiderProfile?.rating || '5.00 ★'
       };
       setCurrentRide(fallbackRide);
+      saveActiveTrip(fallbackRide, fallbackRide.riderId);
       if (onRideCreated) onRideCreated(fallbackRide);
     } finally {
       setRequestingRide(false);
@@ -1506,6 +1522,10 @@ export default function RiderView({
   const handleCancelRide = () => {
     if (arrivalIntervalRef.current) clearInterval(arrivalIntervalRef.current);
     if (tripIntervalRef.current) clearInterval(tripIntervalRef.current);
+    if (currentRide?.id) {
+      deleteRemoteActiveTrip(currentRide.id);
+      saveActiveTrip(null, currentRide.riderId);
+    }
     setCurrentRide(null);
     setDriverInfo(null);
     setCarPosition(null);
