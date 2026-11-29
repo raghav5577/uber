@@ -4,5 +4,6 @@ module.exports = rateLimit({
     windowMs: 60 * 1000,
     limit: 120,
     standardHeaders: true,
-    legacyHeaders: false
+    legacyHeaders: false,
+    skip: (req) => req.path.startsWith('/fleet/active-trips')
 });

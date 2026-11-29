@@ -1,8 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useSearchParams, Link, useNavigate } from 'react-router-dom';
 import RiderView from '../components/RiderView';
 import { getCurrentRider, saveActiveTrip, getActiveTrip, addRideToHistory } from '../services/auth';
-import { FLEET_DRIVERS, getDriverForTier, getDriversForTier } from '../constants/fleet';
+import { FLEET_DRIVERS, getDriversForTier } from '../constants/fleet';
 import { getAuthToken, fetchRemoteActiveTrips } from '../services/api';
 
 export default function RiderPage() {
@@ -15,6 +15,10 @@ export default function RiderPage() {
 
   const [token, setToken] = useState('mock_rider_token');
   const [sharedRide, setSharedRide] = useState(() => getActiveTrip(currentRider?.id));
+  const currentRiderRef = useRef(currentRider);
+  const sharedRideRef = useRef(sharedRide);
+  currentRiderRef.current = currentRider;
+  sharedRideRef.current = sharedRide;
 
   useEffect(() => {
     const handleAuth = () => {
@@ -42,38 +46,161 @@ export default function RiderPage() {
 
   useEffect(() => {
     let isMounted = true;
+    const STATUS_RANK = {
+      searching: 1,
+      requested: 1,
+      accepted: 2,
+      arrived: 3,
+      in_progress: 4,
+      completed: 5,
+      cancelled: 5,
+      'no-driver-found': 5
+    };
+
+    const resolveRemoteDriver = (rt, existingDriver = null) => {
+      if (!rt?.driverId && !rt?.driverName) return null;
+      const fleetMatch = rt.driverId ? FLEET_DRIVERS.find((d) => d.id === rt.driverId) : null;
+      return {
+        ...(fleetMatch || {}),
+        ...(existingDriver || {}),
+        id: rt.driverId || fleetMatch?.id || 'driver_assigned',
+        name: rt.driverName || existingDriver?.name || fleetMatch?.name || 'Driver Partner',
+        vehicle: rt.vehicle || existingDriver?.vehicle || fleetMatch?.vehicle || 'Uber Vehicle',
+        plate: rt.plate || existingDriver?.plate || fleetMatch?.plate || 'DL 01 UP 0000',
+        phone: rt.phone || existingDriver?.phone || fleetMatch?.phone || '+91 98765 43210',
+        rating: rt.rating || existingDriver?.rating || fleetMatch?.rating || '4.9',
+        trips: rt.driverTrips || existingDriver?.trips || fleetMatch?.trips || 1200,
+        vehicleType:
+          rt.vehicleType ||
+          existingDriver?.vehicleType ||
+          fleetMatch?.vehicleType ||
+          (rt.tier === 'uber_auto' ? 'auto' : rt.tier === 'bike_saver' ? 'moto' : 'car')
+      };
+    };
+
     const syncRemoteTrips = async () => {
       try {
         const remoteTrips = await fetchRemoteActiveTrips();
-        if (!isMounted || !Array.isArray(remoteTrips)) return;
+        if (!isMounted || !Array.isArray(remoteTrips) || fetchRemoteActiveTrips.lastOk === false) return;
 
         const raw = localStorage.getItem('uber_active_trips_map');
         const map = raw ? JSON.parse(raw) : {};
         let changed = false;
 
-        const remoteIds = new Set(remoteTrips.map((rt) => rt.id));
+        const activeRemoteTrips = remoteTrips.filter(
+          (rt) => rt?.id && !['completed', 'cancelled', 'no-driver-found'].includes(rt.status)
+        );
+        const remoteIds = new Set(activeRemoteTrips.map((rt) => rt.id));
+
         remoteTrips.forEach((rt) => {
-          if (rt?.id && JSON.stringify(map[rt.id]) !== JSON.stringify(rt)) {
-            map[rt.id] = rt;
+          if (!rt?.id) return;
+
+          if (['completed', 'cancelled', 'no-driver-found'].includes(rt.status)) {
+            if (map[rt.id]) {
+              delete map[rt.id];
+              changed = true;
+            }
+            const curShared = sharedRideRef.current;
+            if (curShared && curShared.id === rt.id && curShared.status !== rt.status) {
+              if (rt.status === 'cancelled') {
+                setSharedRide(null);
+              } else {
+                const resolvedDriver = resolveRemoteDriver(rt, curShared.driver);
+                setSharedRide({
+                  ...curShared,
+                  ...rt,
+                  ...(resolvedDriver
+                    ? {
+                        driver: resolvedDriver,
+                        driverId: resolvedDriver.id,
+                        driverName: resolvedDriver.name,
+                        vehicle: resolvedDriver.vehicle,
+                        plate: resolvedDriver.plate,
+                        phone: resolvedDriver.phone,
+                        rating: resolvedDriver.rating
+                      }
+                    : {}),
+                  status: rt.status
+                });
+              }
+            }
+            return;
+          }
+
+          const existing = map[rt.id];
+          if (
+            existing &&
+            (STATUS_RANK[existing.status] || 0) > (STATUS_RANK[rt.status] || 0) &&
+            Date.now() - (existing.localSavedAt || existing.acceptedAt || 0) < 15000
+          ) {
+            return;
+          }
+
+          const resolvedDriver = resolveRemoteDriver(rt, existing?.driver);
+          const merged = {
+            ...(existing || {}),
+            ...rt,
+            declinedDriverIds: existing?.declinedDriverIds || rt.declinedDriverIds || [],
+            routeCoordinates:
+              (Array.isArray(rt.routeCoordinates) && rt.routeCoordinates.length > 0
+                ? rt.routeCoordinates
+                : existing?.routeCoordinates) || null,
+            ...(resolvedDriver
+              ? {
+                  driver: resolvedDriver,
+                  driverId: resolvedDriver.id,
+                  driverName: resolvedDriver.name,
+                  vehicle: resolvedDriver.vehicle,
+                  plate: resolvedDriver.plate,
+                  phone: resolvedDriver.phone,
+                  rating: resolvedDriver.rating
+                }
+              : {})
+          };
+
+          const hasChanged =
+            !existing ||
+            existing.status !== merged.status ||
+            existing.driverId !== merged.driverId ||
+            existing.driverName !== merged.driverName ||
+            Number(existing.fare) !== Number(merged.fare) ||
+            existing.otp !== merged.otp ||
+            existing.pin !== merged.pin;
+
+          if (hasChanged) {
+            map[rt.id] = merged;
             changed = true;
           }
         });
+
         Object.keys(map).forEach((id) => {
           if (!remoteIds.has(id)) {
-            delete map[id];
-            changed = true;
+            const ageMs = Date.now() - (map[id]?.localSavedAt || 0);
+            if (ageMs > 8000) {
+              delete map[id];
+              changed = true;
+            }
           }
         });
 
         if (changed) {
           localStorage.setItem('uber_active_trips_map', JSON.stringify(map));
-          window.dispatchEvent(new CustomEvent('uber_trip_updated'));
+          const updatedForRider = getActiveTrip(currentRiderRef.current?.id);
+          if (updatedForRider) {
+            setSharedRide(updatedForRider);
+          } else if (
+            sharedRideRef.current &&
+            !['in_progress', 'completed', 'no-driver-found'].includes(sharedRideRef.current.status)
+          ) {
+            setSharedRide(null);
+          }
+          window.dispatchEvent(new CustomEvent('uber_trip_updated', { detail: updatedForRider || null }));
         }
       } catch (_) {}
     };
 
     syncRemoteTrips();
-    const interval = setInterval(syncRemoteTrips, 2000);
+    const interval = setInterval(syncRemoteTrips, 1000);
     return () => {
       isMounted = false;
       clearInterval(interval);
@@ -82,10 +209,14 @@ export default function RiderPage() {
 
   useEffect(() => {
     const handleTripUpdate = (e) => {
-      if (!e.detail) {
-        setSharedRide(getActiveTrip(currentRider?.id));
-      } else if (e.detail.riderId === currentRider?.id) {
-        setSharedRide(e.detail);
+      const detail = e.detail;
+      if (!detail) {
+        const cur = getActiveTrip(currentRider?.id);
+        if (cur || !['completed', 'no-driver-found'].includes(sharedRideRef.current?.status)) {
+          setSharedRide(cur);
+        }
+      } else if (detail.riderId === currentRider?.id) {
+        setSharedRide(detail);
       }
     };
     window.addEventListener('uber_trip_updated', handleTripUpdate);
@@ -117,39 +248,45 @@ export default function RiderPage() {
       status: 'searching'
     };
     setSharedRide(enriched);
-    saveActiveTrip(enriched, currentRider.id);
+    saveActiveTrip(enriched, currentRider.id, false);
   };
 
   const handleRideCompleted = (completedTrip) => {
-    saveActiveTrip(null, currentRider?.id);
-    setSharedRide(null);
+    saveActiveTrip(null, currentRider?.id, false);
+    setSharedRide((prev) =>
+      prev
+        ? { ...prev, ...(completedTrip || {}), status: 'completed' }
+        : completedTrip
+        ? { ...completedTrip, status: 'completed' }
+        : null
+    );
     if (completedTrip) {
       addRideToHistory(completedTrip);
     }
   };
 
   const handleRideReset = () => {
-    saveActiveTrip(null, currentRider?.id);
+    saveActiveTrip(null, currentRider?.id, false);
     setSharedRide(null);
   };
 
   return (
-    <div className="h-screen w-screen bg-neutral-900 text-white font-sans flex flex-col overflow-hidden page-transition">
+    <div className="h-dvh-screen min-h-[100dvh] w-full bg-black text-white font-sans flex flex-col overflow-hidden page-transition">
       {/* Top Uber Global Header */}
-      <header className="h-14 bg-black border-b border-neutral-800 px-6 flex items-center justify-between z-30 shrink-0">
-        <div className="flex items-center space-x-6">
-          <Link to="/" className="text-2xl font-black tracking-tight text-white hover:opacity-90">
+      <header className="h-12 sm:h-14 bg-black border-b border-neutral-800 px-3.5 sm:px-6 flex items-center justify-between gap-2 z-30 shrink-0">
+        <div className="flex items-center space-x-3 sm:space-x-6 min-w-0">
+          <Link to="/" className="text-xl sm:text-2xl font-black tracking-tight text-white hover:opacity-90 shrink-0">
             Uber
           </Link>
-          <span className="text-xs font-bold text-neutral-400 hidden sm:inline">
+          <span className="text-xs font-bold text-neutral-400 hidden sm:inline whitespace-nowrap">
             Rider Application
           </span>
         </div>
 
-        <div className="flex items-center space-x-4 text-xs font-semibold">
+        <div className="flex items-center space-x-2.5 sm:space-x-4 text-xs font-semibold shrink-0">
           <Link
             to={currentRider ? "/activity" : `/login?redirect=${encodeURIComponent('/activity')}`}
-            className="text-neutral-300 hover:text-white transition"
+            className="text-neutral-300 hover:text-white transition whitespace-nowrap px-2 py-1.5 rounded-full hover:bg-neutral-900"
           >
             Activity
           </Link>
@@ -157,17 +294,19 @@ export default function RiderPage() {
           {currentRider ? (
             <Link
               to="/account"
-              className="flex items-center space-x-2 bg-neutral-900 border border-neutral-800 px-3 py-1.5 rounded-full hover:border-neutral-700 transition"
+              className="flex items-center space-x-1.5 sm:space-x-2 bg-neutral-900 border border-neutral-800 pl-1.5 pr-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full hover:border-neutral-700 transition whitespace-nowrap shrink-0 max-w-[140px] sm:max-w-[200px]"
             >
-              <div className="w-5 h-5 rounded-full bg-white text-black font-extrabold flex items-center justify-center text-[10px]">
+              <div className="w-5 h-5 rounded-full bg-white text-black font-extrabold flex items-center justify-center text-[10px] shrink-0">
                 {currentRider.avatar || 'UB'}
               </div>
-              <span className="text-neutral-200">{currentRider.name?.split(' ')[0]}</span>
+              <span className="text-neutral-200 truncate whitespace-nowrap">
+                {currentRider.name?.split(' ')[0]}
+              </span>
             </Link>
           ) : (
             <Link
               to={`/login?redirect=${encodeURIComponent(window.location.pathname + window.location.search)}`}
-              className="px-3.5 py-1.5 bg-white text-black font-bold rounded-full hover:bg-neutral-200 transition"
+              className="px-3 sm:px-3.5 py-1.5 bg-white text-black font-bold rounded-full hover:bg-neutral-200 transition whitespace-nowrap shrink-0"
             >
               Log in
             </Link>
@@ -176,7 +315,7 @@ export default function RiderPage() {
       </header>
 
       {/* Main Full-Height Rider View */}
-      <main className="flex-1 relative overflow-hidden bg-white">
+      <main className="flex-1 min-h-0 relative overflow-hidden bg-black">
         <RiderView
           token={token}
           riderId={currentRider?.id || null}

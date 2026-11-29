@@ -499,8 +499,9 @@ export function getActiveTrip(riderOrDriverId = null) {
 
     // Or check driver partner auth
     const driverAuth = getDriverPartnerAuth();
-    if (driverAuth?.isLoggedIn && driverAuth?.selectedDriverId) {
-      const driverTrip = all.find((t) => t.driverId === driverAuth.selectedDriverId);
+    const activeDrvId = driverAuth?.activeDriverId || driverAuth?.selectedDriverId;
+    if (driverAuth?.isLoggedIn && activeDrvId) {
+      const driverTrip = all.find((t) => t.driverId === activeDrvId);
       if (driverTrip) return driverTrip;
     }
 
@@ -511,7 +512,10 @@ export function getActiveTrip(riderOrDriverId = null) {
   }
 }
 
-export function saveActiveTrip(trip, targetEntityId = null) {
+export function saveActiveTrip(trip, targetEntityId = null, syncRemote = true) {
+  const deletedTripIds = [];
+  let savedTripPayload = trip;
+
   try {
     const raw = localStorage.getItem(ACTIVE_TRIPS_MAP_KEY);
     let map = raw ? JSON.parse(raw) : {};
@@ -526,6 +530,7 @@ export function saveActiveTrip(trip, targetEntityId = null) {
             k === targetEntityId ||
             map[k]?.id === targetEntityId
           ) {
+            if (map[k]?.id) deletedTripIds.push(map[k].id);
             delete map[k];
           }
         });
@@ -533,13 +538,17 @@ export function saveActiveTrip(trip, targetEntityId = null) {
         const currentRider = getCurrentRider();
         if (currentRider?.id) {
           Object.keys(map).forEach((k) => {
-            if (map[k]?.riderId === currentRider.id) delete map[k];
+            if (map[k]?.riderId === currentRider.id) {
+              if (map[k]?.id) deletedTripIds.push(map[k].id);
+              delete map[k];
+            }
           });
         }
       }
       localStorage.removeItem(ACTIVE_TRIP_KEY);
     } else {
       const tripId = trip.id || `trip_${Date.now()}`;
+      savedTripPayload = { ...trip, id: tripId, localSavedAt: Date.now() };
       if (
         trip.status === 'completed' ||
         trip.status === 'no-driver-found' ||
@@ -553,8 +562,8 @@ export function saveActiveTrip(trip, targetEntityId = null) {
         }
         localStorage.removeItem(ACTIVE_TRIP_KEY);
       } else {
-        map[tripId] = trip;
-        localStorage.setItem(ACTIVE_TRIP_KEY, JSON.stringify(trip));
+        map[tripId] = savedTripPayload;
+        localStorage.setItem(ACTIVE_TRIP_KEY, JSON.stringify(savedTripPayload));
       }
     }
 
@@ -563,14 +572,18 @@ export function saveActiveTrip(trip, targetEntityId = null) {
     console.error('Error saving active trip in map', err);
   }
 
-  window.dispatchEvent(new CustomEvent('uber_trip_updated', { detail: trip }));
-  try {
-    if (trip) {
-      syncRemoteActiveTrip(trip);
-    } else if (targetEntityId) {
-      deleteRemoteActiveTrip(targetEntityId);
-    }
-  } catch (_) {}
+  window.dispatchEvent(new CustomEvent('uber_trip_updated', { detail: savedTripPayload }));
+  if (syncRemote) {
+    try {
+      if (savedTripPayload) {
+        syncRemoteActiveTrip(savedTripPayload);
+      } else if (deletedTripIds.length > 0) {
+        deletedTripIds.forEach((id) => deleteRemoteActiveTrip(id));
+      } else if (targetEntityId) {
+        deleteRemoteActiveTrip(targetEntityId);
+      }
+    } catch (_) {}
+  }
 }
 
 // --- Ride History APIs ---
@@ -595,8 +608,13 @@ export function addRideToHistory(tripRecord) {
   try {
     const data = localStorage.getItem(RIDE_HISTORY_KEY);
     const history = data ? JSON.parse(data) : [];
+    const recordId = tripRecord.id || tripRecord.rideId || `trip_${Date.now()}`;
+    const existing = history.find((h) => h.id === recordId);
+    if (existing) {
+      return existing;
+    }
     const entry = {
-      id: tripRecord.id || `trip_${Date.now()}`,
+      id: recordId,
       riderId: tripRecord.riderId || getCurrentRider()?.id,
       driverId: tripRecord.driverId || tripRecord.driver?.id || 'driver_101',
       driverName: tripRecord.driverName || tripRecord.driver?.name || 'Rajesh Kumar',
@@ -604,8 +622,8 @@ export function addRideToHistory(tripRecord) {
       plate: tripRecord.plate || tripRecord.driver?.plate || 'DL 01 AB 1234',
       tier: tripRecord.tier || 'uber_go',
       tierName: tripRecord.tierName || 'Uber Go',
-      sourceName: tripRecord.source?.name || 'Pickup Location',
-      destinationName: tripRecord.destination?.name || 'Dropoff Location',
+      sourceName: tripRecord.source?.name || tripRecord.pickup?.name || 'Pickup Location',
+      destinationName: tripRecord.destination?.name || tripRecord.dropoff?.name || 'Dropoff Location',
       fare: tripRecord.fare || 150,
       date: new Date().toLocaleDateString('en-IN', {
         day: 'numeric',

@@ -389,30 +389,46 @@ exports.getAllUsers = async (req, res, next) => {
  */
 exports.getAllActiveTrips = async (req, res, next) => {
   try {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.set('Pragma', 'no-cache');
+    res.set('Expires', '0');
+
     const { rows } = await pool.query(
       `SELECT
-        id,
-        rider_id AS "riderId",
-        rider_name AS "riderName",
-        rider_phone AS "riderPhone",
-        rider_rating AS "riderRating",
-        driver_id AS "driverId",
-        driver_name AS "driverName",
-        tier,
-        fare,
-        otp,
-        pin,
-        status,
-        source,
-        destination,
-        route_coordinates AS "routeCoordinates",
-        car_position AS "carPosition",
-        created_at AS "createdAt",
-        updated_at AS "updatedAt"
-       FROM active_trips
-       WHERE status NOT IN ('completed', 'cancelled')
-         AND created_at > now() - INTERVAL '3 hours'
-       ORDER BY created_at DESC;`
+        t.id,
+        t.rider_id AS "riderId",
+        t.rider_name AS "riderName",
+        t.rider_phone AS "riderPhone",
+        t.rider_rating AS "riderRating",
+        t.driver_id AS "driverId",
+        COALESCE(t.driver_name, d.name) AS "driverName",
+        d.vehicle AS "vehicle",
+        d.plate AS "plate",
+        d.phone AS "phone",
+        d.rating AS "rating",
+        d.trips AS "driverTrips",
+        d.vehicle_type AS "vehicleType",
+        t.tier,
+        t.fare,
+        t.otp,
+        t.pin,
+        t.status,
+        t.source,
+        t.destination,
+        t.route_coordinates AS "routeCoordinates",
+        t.car_position AS "carPosition",
+        t.created_at AS "createdAt",
+        t.updated_at AS "updatedAt"
+       FROM active_trips t
+       LEFT JOIN drivers d ON t.driver_id = d.id
+       WHERE (
+         t.status NOT IN ('completed', 'cancelled', 'no-driver-found')
+         AND t.created_at > now() - INTERVAL '3 hours'
+       ) OR (
+         t.status IN ('completed', 'no-driver-found')
+         AND t.updated_at > now() - INTERVAL '2 minutes'
+       )
+       ORDER BY t.created_at DESC;`
     );
     res.json({ trips: rows });
   } catch (err) {
@@ -422,7 +438,7 @@ exports.getAllActiveTrips = async (req, res, next) => {
 
 /**
  * POST /fleet/active-trips
- * Creates or updates an active trip across devices
+ * Creates or updates an active trip across devices (without regressing status)
  */
 exports.saveActiveTrip = async (req, res, next) => {
   try {
@@ -440,7 +456,34 @@ exports.saveActiveTrip = async (req, res, next) => {
       ON CONFLICT (id) DO UPDATE SET
         driver_id = COALESCE(EXCLUDED.driver_id, active_trips.driver_id),
         driver_name = COALESCE(EXCLUDED.driver_name, active_trips.driver_name),
-        status = EXCLUDED.status,
+        status = CASE
+          WHEN (
+            CASE active_trips.status
+              WHEN 'searching' THEN 1
+              WHEN 'requested' THEN 1
+              WHEN 'accepted' THEN 2
+              WHEN 'arrived' THEN 3
+              WHEN 'in_progress' THEN 4
+              WHEN 'completed' THEN 5
+              WHEN 'cancelled' THEN 5
+              WHEN 'no-driver-found' THEN 5
+              ELSE 0
+            END
+          ) <= (
+            CASE EXCLUDED.status
+              WHEN 'searching' THEN 1
+              WHEN 'requested' THEN 1
+              WHEN 'accepted' THEN 2
+              WHEN 'arrived' THEN 3
+              WHEN 'in_progress' THEN 4
+              WHEN 'completed' THEN 5
+              WHEN 'cancelled' THEN 5
+              WHEN 'no-driver-found' THEN 5
+              ELSE 0
+            END
+          ) THEN EXCLUDED.status
+          ELSE active_trips.status
+        END,
         fare = EXCLUDED.fare,
         otp = COALESCE(EXCLUDED.otp, active_trips.otp),
         pin = COALESCE(EXCLUDED.pin, active_trips.pin),
@@ -538,7 +581,10 @@ exports.updateActiveTrip = async (req, res, next) => {
 exports.clearActiveTrip = async (req, res, next) => {
   try {
     const { id } = req.params;
-    await pool.query("UPDATE active_trips SET status = 'completed', updated_at = now() WHERE id = $1;", [id]);
+    await pool.query(
+      "UPDATE active_trips SET status = 'cancelled', updated_at = now() WHERE id = $1 AND status <> 'completed';",
+      [id]
+    );
     res.json({ success: true });
   } catch (err) {
     next(err);
