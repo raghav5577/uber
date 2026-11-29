@@ -111,10 +111,56 @@ export default function RiderPage() {
         const map = raw ? JSON.parse(raw) : {};
         let changed = false;
 
+        const rider = currentRiderRef.current || getCurrentRider();
+        if (!rider) return;
+
+        const cleanPhone = (p) => (p || '').replace(/\D/g, '').slice(-10);
+        const matchesCurrentRider = (t) => {
+          if (!t) return false;
+          if (rider.id && (t.riderId === rider.id || t.id === rider.id)) return true;
+          if (rider.email && t.riderEmail && t.riderEmail.toLowerCase() === rider.email.toLowerCase()) return true;
+          if (rider.phone && t.riderPhone && cleanPhone(t.riderPhone) && cleanPhone(t.riderPhone) === cleanPhone(rider.phone)) return true;
+          return false;
+        };
+
         const activeRemoteTrips = remoteTrips.filter(
           (rt) => rt?.id && !['completed', 'cancelled', 'no-driver-found'].includes(rt.status)
         );
         const remoteIds = new Set(activeRemoteTrips.map((rt) => rt.id));
+
+        // Detect remote state for this rider across devices
+        const activeRemoteForRider = activeRemoteTrips.find(matchesCurrentRider);
+        const completedRemoteForRider = remoteTrips.find(
+          (rt) => matchesCurrentRider(rt) && rt.status === 'completed'
+        );
+
+        if (!activeRemoteForRider && !completedRemoteForRider) {
+          // Trip was completed and finished/reset on another device: cleanly return to Welcome screen
+          let clearedAny = false;
+          Object.keys(map).forEach((k) => {
+            if (matchesCurrentRider(map[k])) {
+              delete map[k];
+              clearedAny = true;
+            }
+          });
+          if (clearedAny) {
+            localStorage.setItem('uber_active_trips_map', JSON.stringify(map));
+          }
+          if (sharedRideRef.current) {
+            setSharedRide(null);
+            window.dispatchEvent(new CustomEvent('uber_ride_reset', { detail: { riderId: rider.id } }));
+          }
+        } else if (completedRemoteForRider) {
+          if (!dismissedTripIdsRef.current.has(completedRemoteForRider.id)) {
+            if (map[completedRemoteForRider.id]) {
+              delete map[completedRemoteForRider.id];
+              localStorage.setItem('uber_active_trips_map', JSON.stringify(map));
+            }
+            if (sharedRideRef.current?.status !== 'completed') {
+              window.dispatchEvent(new CustomEvent('uber_ride_completed', { detail: completedRemoteForRider }));
+            }
+          }
+        }
 
         remoteTrips.forEach((rt) => {
           if (!rt?.id || dismissedTripIdsRef.current.has(rt.id)) return;
@@ -183,11 +229,8 @@ export default function RiderPage() {
 
         Object.keys(map).forEach((id) => {
           if (!remoteIds.has(id)) {
-            const ageMs = Date.now() - (map[id]?.localSavedAt || 0);
-            if (ageMs > 8000) {
-              delete map[id];
-              changed = true;
-            }
+            delete map[id];
+            changed = true;
           }
         });
 
@@ -195,13 +238,13 @@ export default function RiderPage() {
           localStorage.setItem('uber_active_trips_map', JSON.stringify(map));
         }
 
-        const updatedForRider = getActiveTrip(currentRiderRef.current?.id);
+        const updatedForRider = getActiveTrip(rider.id);
         if (updatedForRider && !dismissedTripIdsRef.current.has(updatedForRider.id)) {
           if (!sharedRideRef.current || sharedRideRef.current.id !== updatedForRider.id || sharedRideRef.current.status !== updatedForRider.status) {
             setSharedRide(updatedForRider);
           }
           // Cross-Device Voice Call Synchronization
-          const myRiderId = currentRiderRef.current?.id;
+          const myRiderId = rider.id;
           if (updatedForRider.callState) {
             if (isCallForEntity(updatedForRider.callState, { myId: myRiderId, myRole: 'rider', currentRideId: updatedForRider.id })) {
               const rawCall = localStorage.getItem('uber_active_call_state');
