@@ -345,7 +345,13 @@ export default function DriverView({
 
   // Authentication & Status
   const [authToken, setAuthToken] = useState(propToken || '');
-  const [isOnline, setIsOnline] = useState(true);
+  const [isOnline, setIsOnline] = useState(() => {
+    try {
+      const saved = localStorage.getItem('uber_driver_is_online');
+      if (saved !== null) return saved === 'true';
+    } catch (_) {}
+    return true; // default: online
+  });
   const [gpsStatus, setGpsStatus] = useState('active'); // 'active' | 'syncing' | 'error'
   const [speedKmh, setSpeedKmh] = useState(48);
 
@@ -468,6 +474,7 @@ export default function DriverView({
   const handleToggleOnline = async () => {
     const nextStatus = !isOnline;
     setIsOnline(nextStatus);
+    try { localStorage.setItem('uber_driver_is_online', String(nextStatus)); } catch (_) {}
     if (!authToken) return;
 
     try {
@@ -956,6 +963,7 @@ export default function DriverView({
 
     if (andGoOffline) {
       setIsOnline(false);
+      try { localStorage.setItem('uber_driver_is_online', 'false'); } catch (_) {}
       if (authToken) {
         setDriverStatus('offline', authToken).catch(() => {});
       }
