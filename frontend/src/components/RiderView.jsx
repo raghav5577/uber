@@ -561,6 +561,15 @@ export default function RiderView({
     };
   };
 
+  // Safe location normalizer preventing any NaN/undefined coordinates from breaking Leaflet
+  const normalizeLocation = (loc) => {
+    if (!loc) return null;
+    if (typeof loc === 'string') return resolveLocationByName(loc) || LOCATIONS[0];
+    if (typeof loc.lat === 'number' && typeof loc.lng === 'number') return loc;
+    if (loc.name) return resolveLocationByName(loc.name) || LOCATIONS[0];
+    return LOCATIONS[0];
+  };
+
   // Active ride state initialized from props or persisted activeTrip
   const initialTrip = rideState || getActiveTrip();
 
@@ -570,7 +579,8 @@ export default function RiderView({
       const p = resolveLocationByName(initialPickupName);
       if (p) return p;
     }
-    if (initialTrip?.pickup || initialTrip?.source) return initialTrip.pickup || initialTrip.source;
+    const candidate = initialTrip?.pickup || initialTrip?.source;
+    if (candidate) return normalizeLocation(candidate);
     return LOCATIONS[0];
   });
 
@@ -579,7 +589,8 @@ export default function RiderView({
       const d = resolveLocationByName(initialDropoffName);
       if (d) return d;
     }
-    if (initialTrip?.dropoff || initialTrip?.destination) return initialTrip.dropoff || initialTrip.destination;
+    const candidate = initialTrip?.dropoff || initialTrip?.destination;
+    if (candidate) return normalizeLocation(candidate);
     return null;
   });
 
@@ -3079,7 +3090,7 @@ export default function RiderView({
           )}
 
           <MapContainer
-            center={[pickup.lat, pickup.lng]}
+            center={[pickup?.lat || 28.4506, pickup?.lng || 77.5842]}
             zoom={13}
             zoomControl={false}
             scrollWheelZoom={true}
@@ -3121,7 +3132,7 @@ export default function RiderView({
               })}
 
             {/* Pickup Marker */}
-            {pickup && (
+            {pickup?.lat && pickup?.lng && (
               <Marker
                 position={[pickup.lat, pickup.lng]}
                 icon={createPickupIcon()}
@@ -3129,7 +3140,7 @@ export default function RiderView({
             )}
 
             {/* Dropoff Marker */}
-            {dropoff && (
+            {dropoff?.lat && dropoff?.lng && (
               <Marker
                 position={[dropoff.lat, dropoff.lng]}
                 icon={createDropoffIcon()}
