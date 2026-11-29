@@ -1,11 +1,15 @@
 {
   "rewrites": [
     {
-      "source": "/api/:path*",
-      "destination": "http://3-110-169-18.sslip.io/:path*"
+      "source": "/api/(.*)",
+      "destination": "http://3-110-169-18.sslip.io/$1"
     },
     {
-      "source": "/(.*)",
+      "source": "/api",
+      "destination": "http://3-110-169-18.sslip.io"
+    },
+    {
+      "source": "/((?!api/).*)",
       "destination": "/index.html"
     }
   ]
