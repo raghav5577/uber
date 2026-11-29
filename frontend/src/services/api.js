@@ -250,44 +250,67 @@ export async function updateDbDriver(driverId, updateFields) {
 // Cross-Device Active Trips Sync (Mobile Phone <-> Laptop)
 export async function fetchRemoteActiveTrips() {
   try {
-    const res = await fetch(`${API_BASE}/fleet/active-trips`);
-    if (!res.ok) return [];
+    const res = await fetch(`${API_BASE}/fleet/active-trips?_t=${Date.now()}`, {
+      cache: 'no-store'
+    });
+    if (!res.ok) {
+      fetchRemoteActiveTrips.lastOk = false;
+      return [];
+    }
     const data = await res.json();
+    fetchRemoteActiveTrips.lastOk = true;
     return data.trips || [];
   } catch {
+    fetchRemoteActiveTrips.lastOk = false;
     return [];
   }
 }
+fetchRemoteActiveTrips.lastOk = true;
 
 export async function syncRemoteActiveTrip(trip) {
-  if (!trip?.id) return;
+  if (!trip?.id) return null;
   try {
-    await fetch(`${API_BASE}/fleet/active-trips`, {
+    const res = await fetch(`${API_BASE}/fleet/active-trips`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
       body: JSON.stringify(trip)
     });
-  } catch (_) {}
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (_) {
+    return null;
+  }
 }
 
 export async function updateRemoteActiveTrip(id, fields) {
-  if (!id) return;
+  if (!id) return null;
   try {
-    await fetch(`${API_BASE}/fleet/active-trips/${id}`, {
+    const res = await fetch(`${API_BASE}/fleet/active-trips/${id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
       body: JSON.stringify(fields)
     });
-  } catch (_) {}
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (_) {
+    return null;
+  }
 }
 
 export async function deleteRemoteActiveTrip(id) {
-  if (!id) return;
+  if (!id) return null;
   try {
-    await fetch(`${API_BASE}/fleet/active-trips/${id}`, {
-      method: 'DELETE'
+    const res = await fetch(`${API_BASE}/fleet/active-trips/${id}`, {
+      method: 'DELETE',
+      cache: 'no-store'
     });
-  } catch (_) {}
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (_) {
+    return null;
+  }
 }
 
 export async function fetchDbRiders() {

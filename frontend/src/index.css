@@ -2,6 +2,27 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Dynamic viewport height & mobile safe-area helpers */
+@layer utilities {
+  .h-dvh-screen {
+    height: 100vh;
+    height: 100dvh;
+  }
+
+  .min-h-dvh-screen {
+    min-height: 100vh;
+    min-height: 100dvh;
+  }
+
+  .pb-safe {
+    padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+  }
+
+  .pt-safe {
+    padding-top: env(safe-area-inset-top);
+  }
+}
+
 /* Custom Leaflet overrides */
 .leaflet-container {
   width: 100%;
@@ -17,7 +38,7 @@
     opacity: 0.9;
   }
   100% {
-    transform: scale(2.8);
+    transform: scale(2.15);
     opacity: 0;
   }
 }

@@ -41,8 +41,11 @@ import {
   fetchDbFleetDrivers,
   updateDbDriver,
   creditDriverTripEarnings,
-  fetchRemoteActiveTrips
+  fetchRemoteActiveTrips,
+  updateRemoteActiveTrip,
+  syncRemoteActiveTrip
 } from '../services/api';
+import { playOfferAlertChime } from '../services/sound';
 import ActiveCallModal from '../components/ActiveCallModal';
 import ActiveChatModal from '../components/ActiveChatModal';
 import {
@@ -202,6 +205,19 @@ export default function DriverPage() {
   const [completedTripData, setCompletedTripData] = useState(null);
   const wsRef = useRef(null);
   const lastTripIdRef = useRef(null);
+  const selectedDriverIdRef = useRef(selectedDriverId);
+  const activeTripRef = useRef(activeTrip);
+  const driverOnlineMapRef = useRef(driverOnlineMap);
+  const partnerAuthRef = useRef(partnerAuth);
+  const showDriverCollectModalRef = useRef(showDriverCollectModal);
+  const lastLocalMutationTsRef = useRef(0);
+  const alertedOfferIdsRef = useRef(new Set());
+
+  selectedDriverIdRef.current = selectedDriverId;
+  activeTripRef.current = activeTrip;
+  driverOnlineMapRef.current = driverOnlineMap;
+  partnerAuthRef.current = partnerAuth;
+  showDriverCollectModalRef.current = showDriverCollectModal;
 
   // Always reset PIN input when trip changes or when arriving at OTP verification step
   useEffect(() => {
@@ -260,29 +276,107 @@ export default function DriverPage() {
     };
   }, [selectedDriverId]);
 
-  // Poll remote active trips from Supabase database across devices (Mobile Phone <-> Laptop)
+  // Poll remote active trips from database across devices every 1000ms (Mobile Phone <-> Laptop)
   useEffect(() => {
     let isMounted = true;
+    const STATUS_RANK = {
+      searching: 1,
+      requested: 1,
+      accepted: 2,
+      arrived: 3,
+      in_progress: 4,
+      completed: 5,
+      cancelled: 5,
+      'no-driver-found': 5
+    };
+
     const syncRemoteTrips = async () => {
+      const fetchStartTs = Date.now();
       try {
         const remoteTrips = await fetchRemoteActiveTrips();
-        if (!isMounted || !Array.isArray(remoteTrips)) return;
+        if (!isMounted || !Array.isArray(remoteTrips) || fetchRemoteActiveTrips.lastOk === false) return;
+        if (lastLocalMutationTsRef.current > fetchStartTs) return;
 
         const raw = localStorage.getItem('uber_active_trips_map');
         const map = raw ? JSON.parse(raw) : {};
         let changed = false;
 
-        const remoteIds = new Set(remoteTrips.map((rt) => rt.id));
+        const activeRemoteTrips = remoteTrips.filter(
+          (rt) => rt?.id && !['completed', 'cancelled', 'no-driver-found'].includes(rt.status)
+        );
+        const remoteIds = new Set(activeRemoteTrips.map((rt) => rt.id));
+
         remoteTrips.forEach((rt) => {
-          if (rt?.id && JSON.stringify(map[rt.id]) !== JSON.stringify(rt)) {
-            map[rt.id] = rt;
+          if (!rt?.id) return;
+          if (['completed', 'cancelled', 'no-driver-found'].includes(rt.status)) {
+            if (map[rt.id]) {
+              delete map[rt.id];
+              changed = true;
+            }
+            return;
+          }
+
+          const existing = map[rt.id];
+          if (
+            existing &&
+            (STATUS_RANK[existing.status] || 0) > (STATUS_RANK[rt.status] || 0) &&
+            Date.now() - (existing.localSavedAt || existing.acceptedAt || 0) < 15000
+          ) {
+            return;
+          }
+
+          const resolvedDriver = rt.driverId
+            ? {
+                ...(getDriverById(rt.driverId) || {}),
+                ...(existing?.driver || {}),
+                id: rt.driverId,
+                name: rt.driverName || existing?.driver?.name || getDriverById(rt.driverId)?.name,
+                vehicle: rt.vehicle || existing?.driver?.vehicle || getDriverById(rt.driverId)?.vehicle,
+                plate: rt.plate || existing?.driver?.plate || getDriverById(rt.driverId)?.plate,
+                phone: rt.phone || existing?.driver?.phone || getDriverById(rt.driverId)?.phone,
+                rating: rt.rating || existing?.driver?.rating || getDriverById(rt.driverId)?.rating
+              }
+            : null;
+
+          const merged = {
+            ...(existing || {}),
+            ...rt,
+            declinedDriverIds: existing?.declinedDriverIds || rt.declinedDriverIds || [],
+            ...(resolvedDriver
+              ? {
+                  driver: resolvedDriver,
+                  driverId: resolvedDriver.id,
+                  driverName: resolvedDriver.name,
+                  vehicle: resolvedDriver.vehicle,
+                  plate: resolvedDriver.plate,
+                  phone: resolvedDriver.phone,
+                  rating: resolvedDriver.rating
+                }
+              : {})
+          };
+
+          const hasChanged =
+            !existing ||
+            existing.status !== merged.status ||
+            existing.driverId !== merged.driverId ||
+            existing.driverName !== merged.driverName ||
+            Number(existing.fare) !== Number(merged.fare) ||
+            existing.otp !== merged.otp ||
+            existing.pin !== merged.pin;
+
+          if (hasChanged) {
+            map[rt.id] = merged;
             changed = true;
           }
         });
+
         Object.keys(map).forEach((id) => {
           if (!remoteIds.has(id)) {
-            delete map[id];
-            changed = true;
+            const ageMs = Date.now() - (map[id]?.localSavedAt || 0);
+            if (ageMs > 8000) {
+              delete map[id];
+              changed = true;
+            }
           }
         });
 
@@ -290,11 +384,45 @@ export default function DriverPage() {
           localStorage.setItem('uber_active_trips_map', JSON.stringify(map));
           window.dispatchEvent(new CustomEvent('uber_trip_updated'));
         }
+
+        // Immediately surface any unassigned searching/requested offer and play alert chime
+        if (!activeTripRef.current) {
+          const unassigned = activeRemoteTrips.find(
+            (t) => (t.status === 'searching' || t.status === 'requested') && !t.driverId
+          );
+          if (unassigned) {
+            const enrichedOffer = map[unassigned.id] || unassigned;
+            let curDriverId = selectedDriverIdRef.current;
+            const compatibleDrivers = getDriversForTier(enrichedOffer.tier);
+            const isDriverEligible = compatibleDrivers.some((d) => d.id === curDriverId);
+            const isDeclined =
+              Array.isArray(enrichedOffer.declinedDriverIds) &&
+              enrichedOffer.declinedDriverIds.includes(curDriverId);
+
+            if (!isDeclined) {
+              if (!isDriverEligible && !partnerAuthRef.current?.isSingleDriver && compatibleDrivers.length > 0) {
+                curDriverId = compatibleDrivers[0].id;
+                setSelectedDriverId(curDriverId);
+                setActiveFleetDriver(curDriverId);
+              }
+              if (compatibleDrivers.some((d) => d.id === curDriverId)) {
+                setIncomingOffer(enrichedOffer);
+                if (
+                  !alertedOfferIdsRef.current.has(enrichedOffer.id) &&
+                  driverOnlineMapRef.current[curDriverId] !== false
+                ) {
+                  alertedOfferIdsRef.current.add(enrichedOffer.id);
+                  playOfferAlertChime();
+                }
+              }
+            }
+          }
+        }
       } catch (_) {}
     };
 
     syncRemoteTrips();
-    const interval = setInterval(syncRemoteTrips, 2000);
+    const interval = setInterval(syncRemoteTrips, 1000);
     return () => {
       isMounted = false;
       clearInterval(interval);
@@ -304,6 +432,8 @@ export default function DriverPage() {
   // Sync active trip from storage/events with fleet driver dispatch
   useEffect(() => {
     const checkTrip = () => {
+      if (showDriverCollectModalRef.current) return;
+
       // 1. Check if this specific driver is assigned to a trip
       const myTrip = getActiveTrip(selectedDriverId);
 
@@ -333,11 +463,24 @@ export default function DriverPage() {
           searching.declinedDriverIds.includes(selectedDriverId);
 
         if (!isDeclined) {
-          if (!isDriverEligible && compatibleDrivers.length > 0) {
-            setSelectedDriverId(compatibleDrivers[0].id);
-            setActiveFleetDriver(compatibleDrivers[0].id);
+          let targetDriverId = selectedDriverId;
+          if (!isDriverEligible && !partnerAuthRef.current?.isSingleDriver && compatibleDrivers.length > 0) {
+            targetDriverId = compatibleDrivers[0].id;
+            setSelectedDriverId(targetDriverId);
+            setActiveFleetDriver(targetDriverId);
           }
-          setIncomingOffer(searching);
+          if (compatibleDrivers.some((d) => d.id === targetDriverId)) {
+            setIncomingOffer(searching);
+            if (
+              !alertedOfferIdsRef.current.has(searching.id) &&
+              driverOnlineMapRef.current[targetDriverId] !== false
+            ) {
+              alertedOfferIdsRef.current.add(searching.id);
+              playOfferAlertChime();
+            }
+          } else {
+            setIncomingOffer(null);
+          }
         } else {
           setIncomingOffer(null);
         }
@@ -382,7 +525,7 @@ export default function DriverPage() {
     }
   };
 
-  const handleAcceptOffer = (driverToUse = activeDriver) => {
+  const handleAcceptOffer = async (driverToUse = activeDriver) => {
     const all = getAllActiveTrips();
     const latest = all.find(
       (t) =>
@@ -413,17 +556,32 @@ export default function DriverPage() {
       rating: assignedDriver.rating,
       phone: assignedDriver.phone
     };
+
+    lastLocalMutationTsRef.current = Date.now();
     setSelectedDriverId(assignedDriver.id);
     setActiveFleetDriver(assignedDriver.id);
     setActiveTrip(accepted);
-    saveActiveTrip(accepted, latest.riderId);
     setIncomingOffer(null);
     setPinInput('');
     setPinError('');
     setTripStep('arriving');
+    saveActiveTrip(accepted, latest.riderId, false);
+
+    const remoteRes = await updateRemoteActiveTrip(accepted.id, {
+      status: 'accepted',
+      driverId: assignedDriver.id,
+      driverName: assignedDriver.name,
+      vehicle: assignedDriver.vehicle,
+      plate: assignedDriver.plate,
+      phone: assignedDriver.phone,
+      rating: assignedDriver.rating
+    });
+    if (!remoteRes) {
+      await syncRemoteActiveTrip(accepted);
+    }
   };
 
-  const handleDeclineOffer = (driverIdToDecline = selectedDriverId) => {
+  const handleDeclineOffer = async (driverIdToDecline = selectedDriverId) => {
     const all = getAllActiveTrips();
     const latest = all.find((t) => t.id === incomingOffer?.id) || incomingOffer;
     if (!latest || (latest.status !== 'searching' && latest.status !== 'requested')) {
@@ -431,6 +589,7 @@ export default function DriverPage() {
       return;
     }
 
+    lastLocalMutationTsRef.current = Date.now();
     const currentDeclined = Array.isArray(latest.declinedDriverIds) ? latest.declinedDriverIds : [];
     const updatedDeclined = Array.from(new Set([...currentDeclined, driverIdToDecline]));
 
@@ -445,34 +604,50 @@ export default function DriverPage() {
         status: 'no-driver-found'
       };
       setIncomingOffer(null);
-      saveActiveTrip(allDeclinedTrip, latest.riderId);
+      saveActiveTrip(allDeclinedTrip, latest.riderId, false);
+      const remoteRes = await updateRemoteActiveTrip(allDeclinedTrip.id, {
+        status: 'no-driver-found'
+      });
+      if (!remoteRes) {
+        await syncRemoteActiveTrip(allDeclinedTrip);
+      }
     } else {
       // Only this driver declined. Keep the request active for the remaining drivers!
       const updatedTrip = {
         ...latest,
         declinedDriverIds: updatedDeclined
       };
-      saveActiveTrip(updatedTrip, latest.riderId);
+      saveActiveTrip(updatedTrip, latest.riderId, false);
       setIncomingOffer(null);
     }
   };
 
-  const handleArrivedAtPickup = () => {
-    if (activeTrip) {
-      const arrivedTrip = { ...activeTrip, status: 'arrived' };
-      setActiveTrip(arrivedTrip);
-      saveActiveTrip(arrivedTrip);
-    }
+  const handleArrivedAtPickup = async () => {
+    lastLocalMutationTsRef.current = Date.now();
     setPinInput('');
     setPinError('');
     setTripStep('otp');
+    if (activeTrip) {
+      const arrivedTrip = { ...activeTrip, status: 'arrived' };
+      setActiveTrip(arrivedTrip);
+      saveActiveTrip(arrivedTrip, arrivedTrip.riderId, false);
+      const remoteRes = await updateRemoteActiveTrip(arrivedTrip.id, {
+        status: 'arrived',
+        driverId: arrivedTrip.driverId,
+        driverName: arrivedTrip.driverName
+      });
+      if (!remoteRes) {
+        await syncRemoteActiveTrip(arrivedTrip);
+      }
+    }
   };
 
-  const handleVerifyOtp = (e) => {
+  const handleVerifyOtp = async (e) => {
     e.preventDefault();
     if (!activeTrip) return;
     const requiredPin = String(activeTrip.pin || activeTrip.otp || '4821').trim();
     if (pinInput.trim() === requiredPin) {
+      lastLocalMutationTsRef.current = Date.now();
       const started = {
         ...activeTrip,
         status: 'in_progress',
@@ -480,7 +655,7 @@ export default function DriverPage() {
         event: 'TRIP_STARTED'
       };
       setActiveTrip(started);
-      saveActiveTrip(started);
+      saveActiveTrip(started, started.riderId, false);
       setPinInput('');
       setPinError('');
       setTripStep('on_trip');
@@ -503,6 +678,16 @@ export default function DriverPage() {
 
       // 2. Cross-tab synchronized custom events
       window.dispatchEvent(new CustomEvent('uber_ride_started', { detail: started }));
+
+      // 3. Cross-device remote active trip update
+      const remoteRes = await updateRemoteActiveTrip(started.id, {
+        status: 'in_progress',
+        driverId: started.driverId,
+        driverName: started.driverName
+      });
+      if (!remoteRes) {
+        await syncRemoteActiveTrip(started);
+      }
     } else {
       setPinError('Incorrect PIN. Please ask the rider to confirm the 4 digits displayed on their Uber app.');
     }
@@ -510,6 +695,7 @@ export default function DriverPage() {
 
   const handleCompleteTrip = async () => {
     if (!activeTrip) return;
+    lastLocalMutationTsRef.current = Date.now();
     const completedFare = Number(activeTrip.fare) || 150;
     const targetDriverId = activeTrip.driverId || activeTrip.driver?.id || selectedDriverId;
     const completed = { ...activeTrip, status: 'completed' };
@@ -569,19 +755,30 @@ export default function DriverPage() {
       localStorage.setItem('uber_trip_completion_broadcast', JSON.stringify({ ...completed, _ts: Date.now() }));
     } catch (_) {}
     window.dispatchEvent(new CustomEvent('uber_ride_completed', { detail: completed }));
-    saveActiveTrip(completed, activeTrip.riderId);
+    saveActiveTrip(completed, activeTrip.riderId, false);
+
+    // 6. Cross-device remote active trip update
+    const remoteRes = await updateRemoteActiveTrip(completed.id, {
+      status: 'completed',
+      driverId: targetDriverId,
+      driverName: activeTrip.driverName || activeDriver.name,
+      fare: completedFare
+    });
+    if (!remoteRes) {
+      await syncRemoteActiveTrip(completed);
+    }
   };
 
   const handleDriverFinishSettlement = () => {
     setShowDriverCollectModal(false);
-    saveActiveTrip(null, completedTripData?.riderId);
+    saveActiveTrip(null, completedTripData?.id || completedTripData?.riderId, false);
     handleResetTrip();
   };
 
   const handleResetTrip = () => {
     setActiveTrip(null);
     setIncomingOffer(null);
-    saveActiveTrip(null);
+    saveActiveTrip(null, null, false);
     setPinInput('');
     setPinError('');
     setTripStep('idle');

@@ -59,7 +59,7 @@ export default function FloatingOngoingRide() {
           carPosition: { lat: coords[nextIdx][0], lng: coords[nextIdx][1] },
           lastUpdated: Date.now()
         };
-        saveActiveTrip(updated, rider?.id);
+        saveActiveTrip(updated, rider?.id, false);
         setActiveTrip(updated);
       } else {
         // Reached destination
@@ -71,7 +71,7 @@ export default function FloatingOngoingRide() {
           remainingMinutes: 0,
           completedAt: Date.now()
         };
-        saveActiveTrip(null, rider?.id);
+        saveActiveTrip(null, rider?.id, false);
         addRideToHistory(completed);
         const targetDriverId = current.driverId || current.driver?.id;
         if (targetDriverId) {
