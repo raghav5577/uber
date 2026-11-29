@@ -1,9 +1,9 @@
-export const API_BASE = import.meta.env.VITE_API_URL || 'http://3-110-169-18.sslip.io';
-export const WS_BASE = import.meta.env.VITE_WS_URL || (
-  API_BASE.startsWith('https://')
-    ? API_BASE.replace(/^https:\/\//, 'wss://') + '/ws'
-    : API_BASE.replace(/^http:\/\//, 'ws://') + '/ws'
+export const API_BASE = import.meta.env.VITE_API_URL || (
+  typeof window !== 'undefined' && window.location.hostname.includes('vercel.app')
+    ? `${window.location.origin}/api`
+    : 'http://3-110-169-18.sslip.io'
 );
+export const WS_BASE = import.meta.env.VITE_WS_URL || 'ws://3-110-169-18.sslip.io/ws';
 
 export async function getAuthToken(role, userId) {
   const controller = new AbortController();

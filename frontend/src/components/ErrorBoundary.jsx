@@ -40,9 +40,10 @@ export default class ErrorBoundary extends React.Component {
               Go to Home
             </a>
           </div>
-          {import.meta.env?.DEV && this.state.error && (
+          {this.state.error && (
             <div className="mt-8 text-left bg-neutral-950 border border-neutral-800 rounded-xl p-4 max-w-xl w-full text-xs font-mono text-red-400 overflow-x-auto">
-              {this.state.error.toString()}
+              <div className="font-bold text-red-300 mb-1">{this.state.error.name}: {this.state.error.message}</div>
+              <pre className="text-[11px] text-neutral-400 whitespace-pre-wrap">{this.state.error.stack}</pre>
             </div>
           )}
         </div>
