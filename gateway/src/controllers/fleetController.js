@@ -398,6 +398,7 @@ exports.getAllActiveTrips = async (req, res, next) => {
         t.id,
         t.rider_id AS "riderId",
         t.rider_name AS "riderName",
+        t.rider_email AS "riderEmail",
         t.rider_phone AS "riderPhone",
         t.rider_rating AS "riderRating",
         t.driver_id AS "driverId",
@@ -417,6 +418,7 @@ exports.getAllActiveTrips = async (req, res, next) => {
         t.destination,
         t.route_coordinates AS "routeCoordinates",
         t.car_position AS "carPosition",
+        t.call_state AS "callState",
         t.created_at AS "createdAt",
         t.updated_at AS "updatedAt"
        FROM active_trips t
@@ -449,13 +451,15 @@ exports.saveActiveTrip = async (req, res, next) => {
 
     const { rows } = await pool.query(
       `INSERT INTO active_trips (
-        id, rider_id, rider_name, rider_phone, rider_rating,
+        id, rider_id, rider_name, rider_email, rider_phone, rider_rating,
         driver_id, driver_name, tier, fare, otp, pin, status,
-        source, destination, route_coordinates, car_position, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, now())
+        source, destination, route_coordinates, car_position, call_state, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, now())
       ON CONFLICT (id) DO UPDATE SET
+        rider_email = COALESCE(EXCLUDED.rider_email, active_trips.rider_email),
         driver_id = COALESCE(EXCLUDED.driver_id, active_trips.driver_id),
         driver_name = COALESCE(EXCLUDED.driver_name, active_trips.driver_name),
+        call_state = COALESCE(EXCLUDED.call_state, active_trips.call_state),
         status = CASE
           WHEN (
             CASE active_trips.status
@@ -494,6 +498,7 @@ exports.saveActiveTrip = async (req, res, next) => {
         trip.id,
         trip.riderId || trip.rider_id || null,
         trip.riderName || trip.rider_name || 'Rider',
+        trip.riderEmail || trip.rider_email || null,
         trip.riderPhone || trip.rider_phone || null,
         trip.riderRating || trip.rider_rating || '5.00 ★',
         trip.driverId || trip.driver_id || null,
@@ -506,7 +511,8 @@ exports.saveActiveTrip = async (req, res, next) => {
         JSON.stringify(trip.source || trip.pickup || {}),
         JSON.stringify(trip.destination || trip.dropoff || {}),
         JSON.stringify(trip.routeCoordinates || []),
-        trip.carPosition ? JSON.stringify(trip.carPosition) : null
+        trip.carPosition ? JSON.stringify(trip.carPosition) : null,
+        trip.callState || trip.call_state ? JSON.stringify(trip.callState || trip.call_state) : null
       ]
     );
 
@@ -518,12 +524,12 @@ exports.saveActiveTrip = async (req, res, next) => {
 
 /**
  * PATCH /fleet/active-trips/:id
- * Partial update for active trip (e.g. status accepted, pin verified)
+ * Partial update for active trip (e.g. status accepted, pin verified, call state)
  */
 exports.updateActiveTrip = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { status, driverId, driverName, carPosition, fare } = req.body || {};
+    const { status, driverId, driverName, carPosition, fare, callState } = req.body || {};
 
     const updates = [];
     const values = [];
@@ -549,6 +555,10 @@ exports.updateActiveTrip = async (req, res, next) => {
       updates.push(`fare = $${idx++}`);
       values.push(Number(fare));
     }
+    if (callState !== undefined) {
+      updates.push(`call_state = $${idx++}`);
+      values.push(callState ? JSON.stringify(callState) : null);
+    }
 
     if (updates.length === 0) {
       return res.json({ message: 'No updates provided' });
@@ -570,6 +580,52 @@ exports.updateActiveTrip = async (req, res, next) => {
     }
 
     res.json({ success: true, trip: rows[0] });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * POST /fleet/active-trips/:id/call
+ * Sets or updates active voice call state for trip
+ */
+exports.setCallState = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const callState = req.body || {};
+
+    const { rows } = await pool.query(
+      `UPDATE active_trips
+       SET call_state = $1, updated_at = now()
+       WHERE id = $2
+       RETURNING id, call_state AS "callState";`,
+      [JSON.stringify(callState), id]
+    );
+
+    if (rows.length === 0) {
+      throw new AppError(404, `Trip ${id} not found`);
+    }
+
+    res.json({ success: true, callState: rows[0].callState });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * DELETE /fleet/active-trips/:id/call
+ * Clears voice call state for trip
+ */
+exports.endCallState = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    await pool.query(
+      `UPDATE active_trips
+       SET call_state = NULL, updated_at = now()
+       WHERE id = $1;`,
+      [id]
+    );
+    res.json({ success: true, message: 'Call ended' });
   } catch (err) {
     next(err);
   }

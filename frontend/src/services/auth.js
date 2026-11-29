@@ -479,21 +479,28 @@ export function getActiveTrip(riderOrDriverId = null) {
     const all = getAllActiveTrips();
     if (!all || all.length === 0) return null;
 
+    const currentRider = getCurrentRider();
+    const cleanPhone = (p) => (p || '').replace(/\D/g, '').slice(-10);
+
+    const matchesRider = (t, rId, riderObj) => {
+      if (!t) return false;
+      if (rId && (t.riderId === rId || t.driverId === rId || t.id === rId)) return true;
+      if (riderObj?.id && t.riderId === riderObj.id) return true;
+      if (riderObj?.email && t.riderEmail && t.riderEmail.toLowerCase() === riderObj.email.toLowerCase()) return true;
+      if (riderObj?.phone && t.riderPhone && cleanPhone(t.riderPhone) && cleanPhone(t.riderPhone) === cleanPhone(riderObj.phone)) return true;
+      if (riderObj?.name && t.riderName && t.riderName.trim().toLowerCase() === riderObj.name.trim().toLowerCase()) return true;
+      return false;
+    };
+
     if (riderOrDriverId) {
       // Find trip explicitly assigned or created by this entity
-      const matched = all.find(
-        (t) =>
-          t.riderId === riderOrDriverId ||
-          t.driverId === riderOrDriverId ||
-          t.id === riderOrDriverId
-      );
-      return matched || null;
+      const matched = all.find((t) => matchesRider(t, riderOrDriverId, currentRider));
+      if (matched) return matched;
     }
 
     // If no ID specified, infer from current rider
-    const currentRider = getCurrentRider();
-    if (currentRider?.id) {
-      const riderTrip = all.find((t) => t.riderId === currentRider.id);
+    if (currentRider) {
+      const riderTrip = all.find((t) => matchesRider(t, currentRider.id, currentRider));
       if (riderTrip) return riderTrip;
     }
 

@@ -1644,6 +1644,23 @@ export default function RiderView({
           return;
         }
 
+        // Cross-Device Voice Call Synchronization for Rider
+        if (remoteTrip?.callState) {
+          const rawCall = localStorage.getItem('uber_active_call_state');
+          const localCall = rawCall ? JSON.parse(rawCall) : null;
+          if (!localCall || localCall.status !== remoteTrip.callState.status || localCall.startedAt !== remoteTrip.callState.startedAt) {
+            localStorage.setItem('uber_active_call_state', JSON.stringify(remoteTrip.callState));
+            window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: remoteTrip.callState }));
+          }
+        } else {
+          const rawCall = localStorage.getItem('uber_active_call_state');
+          const localCall = rawCall ? JSON.parse(rawCall) : null;
+          if (localCall && (localCall.status === 'ringing' || localCall.status === 'connected')) {
+            localStorage.removeItem('uber_active_call_state');
+            window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: { status: 'ended' } }));
+          }
+        }
+
         const remoteRank = TRIP_STATUS_RANK[remoteTrip.status] || 0;
         const localRank = TRIP_STATUS_RANK[latestLocal.status] || 0;
         if (remoteRank < localRank) {
@@ -1963,6 +1980,7 @@ export default function RiderView({
         compatibleDriverIds: compatibleDrivers.map((d) => d.id),
         riderName: currentRiderProfile?.name || 'Rider',
         riderId: currentRiderProfile?.id || 'rider_user',
+        riderEmail: currentRiderProfile?.email || '',
         riderPhone: currentRiderProfile?.phone || '',
         riderRating: currentRiderProfile?.rating || '5.00 ★',
         localSavedAt: Date.now()
@@ -1996,6 +2014,7 @@ export default function RiderView({
         compatibleDriverIds: compatibleDrivers.map((d) => d.id),
         riderName: selectedRider?.name || currentRiderProfile?.name || 'Rider',
         riderId: selectedRider?.id || currentRiderProfile?.id || 'rider_user',
+        riderEmail: selectedRider?.email || currentRiderProfile?.email || '',
         riderPhone: selectedRider?.phone || currentRiderProfile?.phone || '',
         riderRating: selectedRider?.rating || currentRiderProfile?.rating || '5.00 ★',
         localSavedAt: Date.now()

@@ -313,6 +313,36 @@ export async function deleteRemoteActiveTrip(id) {
   }
 }
 
+export async function setRemoteTripCall(tripId, callState) {
+  if (!tripId) return null;
+  try {
+    const res = await fetch(`${API_BASE}/fleet/active-trips/${tripId}/call`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify(callState)
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (_) {
+    return null;
+  }
+}
+
+export async function endRemoteTripCall(tripId) {
+  if (!tripId) return null;
+  try {
+    const res = await fetch(`${API_BASE}/fleet/active-trips/${tripId}/call`, {
+      method: 'DELETE',
+      cache: 'no-store'
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (_) {
+    return null;
+  }
+}
+
 export async function fetchDbRiders() {
   try {
     const res = await fetch(`${API_BASE}/fleet/riders`);

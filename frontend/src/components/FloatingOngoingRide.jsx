@@ -1,108 +1,119 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import {
   Car,
   Navigation,
   CheckCircle2,
-  ChevronRight
+  ChevronRight,
+  Radio,
+  Clock
 } from 'lucide-react';
-import { getActiveTrip, saveActiveTrip, addRideToHistory, getCurrentRider } from '../services/auth';
-import { creditDriverTripEarnings } from '../services/api';
+import { getActiveTrip, saveActiveTrip, getCurrentRider } from '../services/auth';
+import { fetchRemoteActiveTrips } from '../services/api';
 
 export default function FloatingOngoingRide() {
   const navigate = useNavigate();
   const location = useLocation();
-  const currentRider = getCurrentRider();
+  const [currentRider, setCurrentRider] = useState(() => getCurrentRider());
   const [activeTrip, setActiveTrip] = useState(() => getActiveTrip(currentRider?.id));
+  const currentRiderRef = useRef(currentRider);
+  currentRiderRef.current = currentRider;
 
-  // Listen for real-time trip state updates
+  // Sync rider profile changes (login / switch account)
   useEffect(() => {
-    const checkTrip = () => {
-      const rider = getCurrentRider();
-      setActiveTrip(getActiveTrip(rider?.id));
+    const handleAuth = () => {
+      const r = getCurrentRider();
+      setCurrentRider(r);
+      setActiveTrip(getActiveTrip(r?.id));
     };
-    checkTrip();
-    window.addEventListener('uber_trip_updated', checkTrip);
-    return () => window.removeEventListener('uber_trip_updated', checkTrip);
+    window.addEventListener('uber_auth_changed', handleAuth);
+    return () => window.removeEventListener('uber_auth_changed', handleAuth);
   }, []);
 
-  // Continuous background ride simulation when user is browsing other pages
+  // Real-time remote polling & local event sync across devices
   useEffect(() => {
-    if (!activeTrip || activeTrip.status !== 'in_progress') return;
+    let isMounted = true;
 
-    const interval = setInterval(() => {
-      const rider = getCurrentRider();
-      const current = getActiveTrip(rider?.id);
-      if (!current || current.status !== 'in_progress') return;
-
-      const coords = current.routeCoordinates || [];
-      const totalPoints = coords.length;
-      if (totalPoints < 2) return;
-
-      const curIdx = current.routeIndex || 0;
-      const nextIdx = curIdx + 1;
-
-      if (nextIdx < totalPoints) {
-        const progress = Math.min(99, Math.round((nextIdx / (totalPoints - 1)) * 100));
-        const fractionRemaining = Math.max(0, 1 - nextIdx / (totalPoints - 1));
-        const totalDist = current.distanceKm || 12;
-        const totalEta = current.eta || 18;
-        const remDist = +(fractionRemaining * totalDist).toFixed(2);
-        const remMin = Math.max(1, Math.round(fractionRemaining * totalEta));
-
-        const updated = {
-          ...current,
-          routeIndex: nextIdx,
-          routeProgress: progress,
-          remainingDistanceKm: remDist,
-          remainingMinutes: remMin,
-          carPosition: { lat: coords[nextIdx][0], lng: coords[nextIdx][1] },
-          lastUpdated: Date.now()
-        };
-        saveActiveTrip(updated, rider?.id, false);
-        setActiveTrip(updated);
-      } else {
-        // Reached destination
-        const completed = {
-          ...current,
-          status: 'completed',
-          routeProgress: 100,
-          remainingDistanceKm: 0,
-          remainingMinutes: 0,
-          completedAt: Date.now()
-        };
-        saveActiveTrip(null, rider?.id, false);
-        addRideToHistory(completed);
-        const targetDriverId = current.driverId || current.driver?.id;
-        if (targetDriverId) {
-          creditDriverTripEarnings(targetDriverId, current.fare).catch(() => {});
-        }
+    const checkTripState = async () => {
+      const rider = currentRiderRef.current || getCurrentRider();
+      if (!rider) {
         setActiveTrip(null);
+        return;
       }
-    }, 1200);
 
-    return () => clearInterval(interval);
-  }, [activeTrip?.id, activeTrip?.status]);
+      // 1. First check local storage
+      const localTrip = getActiveTrip(rider.id);
+      if (localTrip && isMounted) {
+        setActiveTrip(localTrip);
+      }
 
-  // Don't render floating pill on driver / fleet portal pages, or on the full ride screen
+      // 2. Fetch remote active trips from backend for cross-device synchronization
+      try {
+        const remoteTrips = await fetchRemoteActiveTrips();
+        if (!isMounted || !Array.isArray(remoteTrips) || fetchRemoteActiveTrips.lastOk === false) return;
+
+        const cleanPhone = (p) => (p || '').replace(/\D/g, '').slice(-10);
+        const myRemoteTrip = remoteTrips.find((t) => {
+          if (!t || ['completed', 'cancelled', 'no-driver-found'].includes(t.status)) return false;
+          if (rider.id && t.riderId === rider.id) return true;
+          if (rider.email && t.riderEmail && t.riderEmail.toLowerCase() === rider.email.toLowerCase()) return true;
+          if (rider.phone && t.riderPhone && cleanPhone(t.riderPhone) === cleanPhone(rider.phone)) return true;
+          if (rider.name && t.riderName && t.riderName.trim().toLowerCase() === rider.name.trim().toLowerCase()) return true;
+          return false;
+        });
+
+        if (myRemoteTrip) {
+          // Cache in local map for instant retrieval
+          const raw = localStorage.getItem('uber_active_trips_map');
+          const map = raw ? JSON.parse(raw) : {};
+          if (!map[myRemoteTrip.id] || map[myRemoteTrip.id].status !== myRemoteTrip.status) {
+            map[myRemoteTrip.id] = { ...(map[myRemoteTrip.id] || {}), ...myRemoteTrip, localSavedAt: Date.now() };
+            localStorage.setItem('uber_active_trips_map', JSON.stringify(map));
+            window.dispatchEvent(new CustomEvent('uber_trip_updated', { detail: myRemoteTrip }));
+          }
+          if (isMounted) setActiveTrip(myRemoteTrip);
+        } else if (!localTrip || ['completed', 'cancelled', 'no-driver-found'].includes(localTrip?.status)) {
+          if (isMounted) setActiveTrip(null);
+        }
+      } catch (_) {}
+    };
+
+    checkTripState();
+    const interval = setInterval(checkTripState, 1000);
+
+    const handleLocalUpdate = (e) => {
+      if (e.detail) {
+        setActiveTrip(e.detail);
+      } else {
+        const r = currentRiderRef.current || getCurrentRider();
+        setActiveTrip(getActiveTrip(r?.id));
+      }
+    };
+
+    window.addEventListener('uber_trip_updated', handleLocalUpdate);
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+      window.removeEventListener('uber_trip_updated', handleLocalUpdate);
+    };
+  }, []);
+
+  // Never render on driver or fleet partner pages
   const isDriverOrFleet =
     location.pathname.startsWith('/driver') ||
     location.pathname.startsWith('/fleet');
+  if (isDriverOrFleet) return null;
+
+  // Strict Rider Isolation: only render if user is logged in and active trip exists
+  if (!currentRider || !activeTrip) return null;
+
+  // Only render for active ride statuses
+  const ACTIVE_STATUSES = ['searching', 'requested', 'accepted', 'arrived', 'in_progress'];
+  if (!ACTIVE_STATUSES.includes(activeTrip.status)) return null;
+
+  // If on /ride and full ride UI is already open, do not duplicate/overlap unless minimized
   const isRidePage = location.pathname === '/ride' || location.pathname === '/rider';
-  if (isDriverOrFleet || isRidePage) return null;
-
-  // Strict Rider Isolation: only render if the active trip belongs to this logged in rider
-  if (!currentRider || !activeTrip || activeTrip.riderId !== currentRider.id) {
-    return null;
-  }
-
-  // Only render if there is an active ongoing trip
-  if (
-    !activeTrip ||
-    (activeTrip.status !== 'in_progress' &&
-      activeTrip.status !== 'arrived' &&
-      activeTrip.status !== 'accepted')
-  ) {
+  if (isRidePage && window.__UBER_RIDER_FULL_VIEW_ACTIVE__) {
     return null;
   }
 
@@ -112,18 +123,28 @@ export default function FloatingOngoingRide() {
     activeTrip.dropoff ||
     'Destination';
 
+  const pickupName =
+    activeTrip.source?.name ||
+    activeTrip.pickup?.name ||
+    activeTrip.pickup ||
+    'Pickup Location';
+
   const driverName = activeTrip.driverName || activeTrip.driver?.name || 'Driver Partner';
-  const progressPercent = Math.max(4, Math.min(100, activeTrip.routeProgress || 0));
-  const remainingMins = activeTrip.remainingMinutes !== undefined ? activeTrip.remainingMinutes : 15;
-  const remainingKm = activeTrip.remainingDistanceKm !== undefined ? activeTrip.remainingDistanceKm : 8.5;
+  const progressPercent = Math.max(4, Math.min(100, activeTrip.routeProgress || (activeTrip.status === 'in_progress' ? 45 : 10)));
+  const remainingMins = activeTrip.remainingMinutes !== undefined ? activeTrip.remainingMinutes : (activeTrip.eta || 10);
+  const remainingKm = activeTrip.remainingDistanceKm !== undefined ? activeTrip.remainingDistanceKm : 6.2;
 
   // SVG Circular progress values
   const radius = 18;
   const circumference = 2 * Math.PI * radius;
   const strokeOffset = circumference - (progressPercent / 100) * circumference;
 
-  const handleOpenRide = () => {
-    navigate('/ride');
+  const handleOpenRide = (e) => {
+    e.stopPropagation();
+    window.dispatchEvent(new CustomEvent('uber_open_active_ride', { detail: activeTrip }));
+    if (!isRidePage) {
+      navigate('/ride');
+    }
   };
 
   return (
@@ -133,7 +154,7 @@ export default function FloatingOngoingRide() {
       className="fixed bottom-6 left-1/2 -translate-x-1/2 sm:left-auto sm:right-6 sm:translate-x-0 z-50 group cursor-pointer animate-in slide-in-from-bottom-5 fade-in duration-300"
     >
       <div className="bg-neutral-950/95 backdrop-blur-xl border border-neutral-700/80 hover:border-emerald-500/70 text-white rounded-full p-2 pr-5 shadow-2xl hover:shadow-emerald-500/20 flex items-center space-x-3.5 transition-all duration-300 hover:scale-[1.03] active:scale-[0.98] ring-1 ring-white/10 hover:ring-emerald-500/40 max-w-[92vw] sm:max-w-md">
-        {/* Left: Floating Circular Progress Ring with Car Icon */}
+        {/* Left: Floating Circular Progress Ring with Status Icon */}
         <div className="relative w-12 h-12 shrink-0 flex items-center justify-center">
           <svg className="w-12 h-12 -rotate-90 transform" viewBox="0 0 44 44">
             <circle
@@ -148,7 +169,7 @@ export default function FloatingOngoingRide() {
               cx="22"
               cy="22"
               r={radius}
-              stroke="#10b981"
+              stroke={activeTrip.status === 'searching' || activeTrip.status === 'requested' ? '#3b82f6' : '#10b981'}
               strokeWidth="3.5"
               strokeDasharray={circumference}
               strokeDashoffset={strokeOffset}
@@ -160,46 +181,80 @@ export default function FloatingOngoingRide() {
 
           {/* Center Icon inside Progress Ring */}
           <div className="absolute inset-0 flex items-center justify-center">
-            {activeTrip.status === 'in_progress' ? (
-              <Car className="w-5 h-5 text-emerald-400 group-hover:scale-110 transition duration-200" />
+            {activeTrip.status === 'searching' || activeTrip.status === 'requested' ? (
+              <Radio className="w-5 h-5 text-blue-400 animate-pulse" />
             ) : activeTrip.status === 'arrived' ? (
-              <CheckCircle2 className="w-5 h-5 text-emerald-400 animate-pulse" />
+              <CheckCircle2 className="w-5 h-5 text-emerald-400 animate-bounce" />
+            ) : activeTrip.status === 'in_progress' ? (
+              <Car className="w-5 h-5 text-emerald-400 group-hover:scale-110 transition duration-200" />
             ) : (
-              <Navigation className="w-5 h-5 text-blue-400" />
+              <Navigation className="w-5 h-5 text-emerald-400" />
             )}
           </div>
 
           {/* Pulse ring indicator */}
-          <span className="absolute top-0 right-0 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-neutral-950 animate-ping" />
-          <span className="absolute top-0 right-0 w-3 h-3 rounded-full bg-emerald-500 ring-2 ring-neutral-950" />
+          <span
+            className={`absolute top-0 right-0 w-3 h-3 rounded-full ring-2 ring-neutral-950 animate-ping ${
+              activeTrip.status === 'searching' || activeTrip.status === 'requested'
+                ? 'bg-blue-400'
+                : 'bg-emerald-400'
+            }`}
+          />
+          <span
+            className={`absolute top-0 right-0 w-3 h-3 rounded-full ring-2 ring-neutral-950 ${
+              activeTrip.status === 'searching' || activeTrip.status === 'requested'
+                ? 'bg-blue-500'
+                : 'bg-emerald-500'
+            }`}
+          />
         </div>
 
         {/* Center: Live Ride Telemetry */}
         <div className="truncate min-w-0 pr-2">
           <div className="flex items-center space-x-2">
-            <span className="text-[10px] uppercase font-black tracking-wider text-emerald-400 flex items-center space-x-1">
+            <span
+              className={`text-[10px] uppercase font-black tracking-wider flex items-center space-x-1 ${
+                activeTrip.status === 'searching' || activeTrip.status === 'requested'
+                  ? 'text-blue-400'
+                  : 'text-emerald-400'
+              }`}
+            >
               <span>
-                {activeTrip.status === 'in_progress'
-                  ? 'On Trip'
+                {activeTrip.status === 'searching' || activeTrip.status === 'requested'
+                  ? 'Finding Driver'
                   : activeTrip.status === 'arrived'
                   ? 'Driver Arrived'
+                  : activeTrip.status === 'in_progress'
+                  ? 'On Trip'
                   : 'Driver En Route'}
               </span>
               <span>•</span>
-              <span>{progressPercent}%</span>
+              <span>
+                {activeTrip.status === 'searching' || activeTrip.status === 'requested'
+                  ? `PIN: ${activeTrip.pin || activeTrip.otp || '2907'}`
+                  : `${progressPercent}%`}
+              </span>
             </span>
           </div>
 
           <div className="text-xs font-extrabold text-white truncate max-w-[200px] sm:max-w-[240px]">
-            Heading to {destinationName}
+            {activeTrip.status === 'searching' || activeTrip.status === 'requested'
+              ? `From ${pickupName}`
+              : `Heading to ${destinationName}`}
           </div>
 
           <div className="text-[11px] text-neutral-400 truncate flex items-center space-x-1.5 font-medium">
-            <span>
-              {remainingMins} mins ({remainingKm} km)
-            </span>
-            <span>•</span>
-            <span className="text-neutral-300 font-semibold truncate">{driverName}</span>
+            {activeTrip.status === 'searching' || activeTrip.status === 'requested' ? (
+              <span>Broadcasting to nearby fleet drivers</span>
+            ) : (
+              <>
+                <span>
+                  {remainingMins} mins ({remainingKm} km)
+                </span>
+                <span>•</span>
+                <span className="text-neutral-300 font-semibold truncate">{driverName}</span>
+              </>
+            )}
           </div>
         </div>
 

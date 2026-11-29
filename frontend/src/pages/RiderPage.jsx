@@ -20,6 +20,28 @@ export default function RiderPage() {
   currentRiderRef.current = currentRider;
   sharedRideRef.current = sharedRide;
 
+  // Signal to FloatingOngoingRide whether the full ride card is actively open
+  useEffect(() => {
+    window.__UBER_RIDER_FULL_VIEW_ACTIVE__ = Boolean(
+      sharedRide && ['searching', 'requested', 'accepted', 'arrived', 'in_progress'].includes(sharedRide.status)
+    );
+    return () => {
+      window.__UBER_RIDER_FULL_VIEW_ACTIVE__ = false;
+    };
+  }, [sharedRide?.id, sharedRide?.status]);
+
+  // Support opening active ride from FloatingOngoingRide round popup
+  useEffect(() => {
+    const handleOpenRide = (e) => {
+      const trip = e.detail || getActiveTrip(currentRiderRef.current?.id);
+      if (trip) {
+        setSharedRide(trip);
+      }
+    };
+    window.addEventListener('uber_open_active_ride', handleOpenRide);
+    return () => window.removeEventListener('uber_open_active_ride', handleOpenRide);
+  }, []);
+
   useEffect(() => {
     const handleAuth = () => {
       const r = getCurrentRider();
@@ -185,15 +207,37 @@ export default function RiderPage() {
 
         if (changed) {
           localStorage.setItem('uber_active_trips_map', JSON.stringify(map));
-          const updatedForRider = getActiveTrip(currentRiderRef.current?.id);
-          if (updatedForRider) {
+        }
+
+        const updatedForRider = getActiveTrip(currentRiderRef.current?.id);
+        if (updatedForRider) {
+          if (!sharedRideRef.current || sharedRideRef.current.id !== updatedForRider.id || sharedRideRef.current.status !== updatedForRider.status) {
             setSharedRide(updatedForRider);
-          } else if (
-            sharedRideRef.current &&
-            !['in_progress', 'completed', 'no-driver-found'].includes(sharedRideRef.current.status)
-          ) {
-            setSharedRide(null);
           }
+          // Cross-Device Voice Call Synchronization
+          if (updatedForRider.callState) {
+            const rawCall = localStorage.getItem('uber_active_call_state');
+            const localCall = rawCall ? JSON.parse(rawCall) : null;
+            if (!localCall || localCall.status !== updatedForRider.callState.status || localCall.startedAt !== updatedForRider.callState.startedAt) {
+              localStorage.setItem('uber_active_call_state', JSON.stringify(updatedForRider.callState));
+              window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: updatedForRider.callState }));
+            }
+          } else {
+            const rawCall = localStorage.getItem('uber_active_call_state');
+            const localCall = rawCall ? JSON.parse(rawCall) : null;
+            if (localCall && (localCall.status === 'ringing' || localCall.status === 'connected')) {
+              localStorage.removeItem('uber_active_call_state');
+              window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: { status: 'ended' } }));
+            }
+          }
+        } else if (
+          sharedRideRef.current &&
+          !['in_progress', 'completed', 'no-driver-found'].includes(sharedRideRef.current.status)
+        ) {
+          setSharedRide(null);
+        }
+
+        if (changed) {
           window.dispatchEvent(new CustomEvent('uber_trip_updated', { detail: updatedForRider || null }));
         }
       } catch (_) {}
@@ -210,18 +254,26 @@ export default function RiderPage() {
   useEffect(() => {
     const handleTripUpdate = (e) => {
       const detail = e.detail;
+      const r = currentRiderRef.current || getCurrentRider();
       if (!detail) {
-        const cur = getActiveTrip(currentRider?.id);
+        const cur = getActiveTrip(r?.id);
         if (cur || !['completed', 'no-driver-found'].includes(sharedRideRef.current?.status)) {
           setSharedRide(cur);
         }
-      } else if (detail.riderId === currentRider?.id) {
-        setSharedRide(detail);
+      } else {
+        const matches =
+          detail.riderId === r?.id ||
+          (r?.email && detail.riderEmail && detail.riderEmail.toLowerCase() === r.email.toLowerCase()) ||
+          (r?.phone && detail.riderPhone && detail.riderPhone.replace(/\D/g, '') === r.phone.replace(/\D/g, '')) ||
+          (r?.name && detail.riderName && detail.riderName.toLowerCase() === r.name.toLowerCase());
+        if (matches) {
+          setSharedRide(detail);
+        }
       }
     };
     window.addEventListener('uber_trip_updated', handleTripUpdate);
     return () => window.removeEventListener('uber_trip_updated', handleTripUpdate);
-  }, [currentRider?.id]);
+  }, []);
 
   const handleRideCreated = (ride) => {
     if (!currentRider) {
