@@ -35,6 +35,8 @@ services:
       PORT: 3000
       NODE_ENV: ${NODE_ENV}
       JWT_SECRET: ${JWT_SECRET}
+      DATABASE_URL: ${DATABASE_URL}
+      DB_SSL: ${DB_SSL}
       REDIS_URL: redis://redis:6379
       RIDE_SERVICE_URL: http://ride-service:3001
       LOCATION_SERVICE_URL: http://location-service:3003
