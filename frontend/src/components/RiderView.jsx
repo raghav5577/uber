@@ -2192,6 +2192,10 @@ export default function RiderView({
     if (arrivalIntervalRef.current) clearInterval(arrivalIntervalRef.current);
     if (tripIntervalRef.current) clearInterval(tripIntervalRef.current);
 
+    if (currentRide?.id) {
+      deleteRemoteActiveTrip(currentRide.id).catch(() => {});
+    }
+
     saveActiveTrip(null, currentRide?.riderId || activeRider?.id, false);
     hasTriggeredRideStartedRef.current = false;
     hasCompletedTriggeredRef.current = false;
