@@ -485,36 +485,37 @@ export function getActiveTrip(riderOrDriverId = null) {
     const all = getAllActiveTrips();
     if (!all || all.length === 0) return null;
 
-    const currentRider = getCurrentRider();
     const cleanPhone = (p) => (p || '').replace(/\D/g, '').slice(-10);
 
-    const matchesRider = (t, rId, riderObj) => {
-      if (!t) return false;
-      if (rId && (t.riderId === rId || t.driverId === rId || t.id === rId)) return true;
-      if (riderObj?.id && t.riderId === riderObj.id) return true;
-      if (riderObj?.email && t.riderEmail && t.riderEmail.toLowerCase() === riderObj.email.toLowerCase()) return true;
-      if (riderObj?.phone && t.riderPhone && cleanPhone(t.riderPhone) && cleanPhone(t.riderPhone) === cleanPhone(riderObj.phone)) return true;
-      return false;
-    };
-
     if (riderOrDriverId) {
-      // Find trip explicitly assigned or created by this entity
-      const matched = all.find((t) => matchesRider(t, riderOrDriverId, currentRider));
-      if (matched) return matched;
+      const isDriver = riderOrDriverId.startsWith('driver_') || riderOrDriverId.startsWith('fleet_');
+      if (isDriver) {
+        return all.find((t) => t && t.driverId === riderOrDriverId && ['accepted', 'arrived', 'in_progress'].includes(t.status)) || null;
+      }
+      return all.find((t) => {
+        if (!t || ['completed', 'cancelled', 'no-driver-found'].includes(t.status)) return false;
+        if (t.riderId === riderOrDriverId || t.id === riderOrDriverId) return true;
+        return false;
+      }) || null;
     }
 
     // If no ID specified, infer from current rider
-    if (currentRider) {
-      const riderTrip = all.find((t) => matchesRider(t, currentRider.id, currentRider));
-      if (riderTrip) return riderTrip;
+    const currentRider = getCurrentRider();
+    if (currentRider?.id) {
+      return all.find((t) => {
+        if (!t || ['completed', 'cancelled', 'no-driver-found'].includes(t.status)) return false;
+        if (t.riderId === currentRider.id) return true;
+        if (currentRider.email && t.riderEmail && t.riderEmail.toLowerCase() === currentRider.email.toLowerCase()) return true;
+        if (currentRider.phone && t.riderPhone && cleanPhone(t.riderPhone) && cleanPhone(t.riderPhone) === cleanPhone(currentRider.phone)) return true;
+        return false;
+      }) || null;
     }
 
     // Or check driver partner auth
     const driverAuth = getDriverPartnerAuth();
     const activeDrvId = driverAuth?.activeDriverId || driverAuth?.selectedDriverId;
     if (driverAuth?.isLoggedIn && activeDrvId) {
-      const driverTrip = all.find((t) => t.driverId === activeDrvId);
-      if (driverTrip) return driverTrip;
+      return all.find((t) => t && t.driverId === activeDrvId && ['accepted', 'arrived', 'in_progress'].includes(t.status)) || null;
     }
 
     // Never leak another user's or driver's trip!
