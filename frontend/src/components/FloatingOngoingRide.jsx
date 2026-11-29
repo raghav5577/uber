@@ -71,7 +71,28 @@ export default function FloatingOngoingRide() {
             window.dispatchEvent(new CustomEvent('uber_trip_updated', { detail: myRemoteTrip }));
           }
           if (isMounted) setActiveTrip(myRemoteTrip);
-        } else if (!localTrip || ['completed', 'cancelled', 'no-driver-found'].includes(localTrip?.status)) {
+        } else {
+          // Remote backend has no active trip for this rider: cleanly clear local stale trip
+          const raw = localStorage.getItem('uber_active_trips_map');
+          if (raw) {
+            try {
+              const map = JSON.parse(raw);
+              let changed = false;
+              Object.keys(map).forEach((k) => {
+                if (
+                  map[k]?.riderId === rider.id ||
+                  (rider.email && map[k]?.riderEmail && map[k].riderEmail.toLowerCase() === rider.email.toLowerCase())
+                ) {
+                  delete map[k];
+                  changed = true;
+                }
+              });
+              if (changed) {
+                localStorage.setItem('uber_active_trips_map', JSON.stringify(map));
+              }
+            } catch (_) {}
+          }
+          localStorage.removeItem('uber_active_trip');
           if (isMounted) setActiveTrip(null);
         }
       } catch (_) {}

@@ -539,6 +539,7 @@ export function saveActiveTrip(trip, targetEntityId = null, syncRemote = true) {
           if (
             map[k]?.riderId === targetEntityId ||
             map[k]?.driverId === targetEntityId ||
+            map[k]?.riderEmail === targetEntityId ||
             k === targetEntityId ||
             map[k]?.id === targetEntityId
           ) {
@@ -550,7 +551,10 @@ export function saveActiveTrip(trip, targetEntityId = null, syncRemote = true) {
         const currentRider = getCurrentRider();
         if (currentRider?.id) {
           Object.keys(map).forEach((k) => {
-            if (map[k]?.riderId === currentRider.id) {
+            if (
+              map[k]?.riderId === currentRider.id ||
+              (currentRider.email && map[k]?.riderEmail === currentRider.email)
+            ) {
               if (map[k]?.id) deletedTripIds.push(map[k].id);
               delete map[k];
             }
@@ -569,11 +573,28 @@ export function saveActiveTrip(trip, targetEntityId = null, syncRemote = true) {
         delete map[tripId];
         if (trip.riderId) {
           Object.keys(map).forEach((k) => {
-            if (map[k]?.riderId === trip.riderId) delete map[k];
+            if (
+              map[k]?.riderId === trip.riderId ||
+              (trip.riderEmail && map[k]?.riderEmail === trip.riderEmail)
+            ) {
+              delete map[k];
+            }
           });
         }
         localStorage.removeItem(ACTIVE_TRIP_KEY);
       } else {
+        // Enforce strictly ONE active trip per rider account to prevent duplicate ghost rides:
+        if (trip.riderId) {
+          Object.keys(map).forEach((k) => {
+            if (
+              k !== tripId &&
+              (map[k]?.riderId === trip.riderId ||
+                (trip.riderEmail && map[k]?.riderEmail === trip.riderEmail))
+            ) {
+              delete map[k];
+            }
+          });
+        }
         map[tripId] = savedTripPayload;
         localStorage.setItem(ACTIVE_TRIP_KEY, JSON.stringify(savedTripPayload));
       }

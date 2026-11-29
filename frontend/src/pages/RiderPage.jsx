@@ -234,11 +234,10 @@ export default function RiderPage() {
               window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: { status: 'ended', rideId: updatedForRider.id } }));
             }
           }
-        } else if (
-          sharedRideRef.current &&
-          !['in_progress', 'completed', 'no-driver-found'].includes(sharedRideRef.current.status)
-        ) {
-          setSharedRide(null);
+        } else {
+          if (sharedRideRef.current && sharedRideRef.current.status !== 'completed') {
+            setSharedRide(null);
+          }
         }
 
         if (changed) {
