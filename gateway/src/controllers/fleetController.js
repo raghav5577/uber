@@ -355,3 +355,31 @@ exports.creditTrip = async (req, res, next) => {
     next(err);
   }
 };
+
+/**
+ * GET /users
+ * Returns all registered users from database
+ */
+exports.getAllUsers = async (req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT
+        id,
+        name,
+        email,
+        phone,
+        role,
+        rating,
+        trips,
+        home_area AS "homeArea",
+        avatar,
+        created_at AS "createdAt"
+       FROM users
+       ORDER BY created_at ASC;`
+    );
+    res.json({ users: rows });
+  } catch (err) {
+    next(err);
+  }
+};
+

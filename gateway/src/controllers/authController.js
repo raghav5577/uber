@@ -116,13 +116,14 @@ exports.login = async (req, res, next) => {
     const cleanId = loginId.toLowerCase();
     const digitsOnly = loginId.replace(/[^0-9]/g, '');
 
-    // Query user by email or phone
+    // Query user by email or phone (supports 10-digit, with/without +91 or formatting)
+    const phoneMatcher = digitsOnly.length >= 10 ? digitsOnly.slice(-10) : digitsOnly;
     const userQuery = await pool.query(
       `SELECT * FROM users
        WHERE LOWER(email) = $1
-          OR (phone IS NOT NULL AND REPLACE(REPLACE(phone, ' ', ''), '-', '') = $2)
+          OR (phone IS NOT NULL AND REGEXP_REPLACE(phone, '[^0-9]', '', 'g') LIKE '%' || $2)
        LIMIT 1;`,
-      [cleanId, digitsOnly || 'non_matching_number']
+      [cleanId, phoneMatcher || 'non_matching_number']
     );
 
     if (userQuery.rows.length === 0) {
