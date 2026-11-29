@@ -128,24 +128,8 @@ export default function RiderPage() {
             if (curShared && curShared.id === rt.id && curShared.status !== rt.status) {
               if (rt.status === 'cancelled') {
                 setSharedRide(null);
-              } else {
-                const resolvedDriver = resolveRemoteDriver(rt, curShared.driver);
-                setSharedRide({
-                  ...curShared,
-                  ...rt,
-                  ...(resolvedDriver
-                    ? {
-                        driver: resolvedDriver,
-                        driverId: resolvedDriver.id,
-                        driverName: resolvedDriver.name,
-                        vehicle: resolvedDriver.vehicle,
-                        plate: resolvedDriver.plate,
-                        phone: resolvedDriver.phone,
-                        rating: resolvedDriver.rating
-                      }
-                    : {}),
-                  status: rt.status
-                });
+              } else if (rt.status === 'completed') {
+                window.dispatchEvent(new CustomEvent('uber_ride_completed', { detail: rt }));
               }
             }
             return;

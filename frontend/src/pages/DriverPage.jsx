@@ -666,6 +666,20 @@ export default function DriverPage() {
     if (!remoteRes) {
       await syncRemoteActiveTrip(accepted);
     }
+
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      try {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'RIDE_ACCEPTED',
+            rideId: accepted.id,
+            riderId: accepted.riderId,
+            driverId: assignedDriver.id,
+            data: accepted
+          })
+        );
+      } catch (_) {}
+    }
   };
 
   const handleDeclineOffer = async (driverIdToDecline = selectedDriverId) => {
@@ -831,6 +845,7 @@ export default function DriverPage() {
           JSON.stringify({
             type: 'RIDE_COMPLETED',
             rideId: activeTrip.rideId || activeTrip.id,
+            riderId: activeTrip.riderId,
             fare: completedFare,
             driverId: targetDriverId
           })
