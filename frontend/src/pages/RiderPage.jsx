@@ -4,6 +4,7 @@ import RiderView from '../components/RiderView';
 import { getCurrentRider, saveActiveTrip, getActiveTrip, addRideToHistory } from '../services/auth';
 import { FLEET_DRIVERS, getDriversForTier } from '../constants/fleet';
 import { getAuthToken, fetchRemoteActiveTrips } from '../services/api';
+import { isCallForEntity } from '../services/tripComms';
 
 export default function RiderPage() {
   const navigate = useNavigate();
@@ -215,19 +216,22 @@ export default function RiderPage() {
             setSharedRide(updatedForRider);
           }
           // Cross-Device Voice Call Synchronization
+          const myRiderId = currentRiderRef.current?.id;
           if (updatedForRider.callState) {
-            const rawCall = localStorage.getItem('uber_active_call_state');
-            const localCall = rawCall ? JSON.parse(rawCall) : null;
-            if (!localCall || localCall.status !== updatedForRider.callState.status || localCall.startedAt !== updatedForRider.callState.startedAt) {
-              localStorage.setItem('uber_active_call_state', JSON.stringify(updatedForRider.callState));
-              window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: updatedForRider.callState }));
+            if (isCallForEntity(updatedForRider.callState, { myId: myRiderId, myRole: 'rider', currentRideId: updatedForRider.id })) {
+              const rawCall = localStorage.getItem('uber_active_call_state');
+              const localCall = rawCall ? JSON.parse(rawCall) : null;
+              if (!localCall || localCall.status !== updatedForRider.callState.status || localCall.startedAt !== updatedForRider.callState.startedAt) {
+                localStorage.setItem('uber_active_call_state', JSON.stringify(updatedForRider.callState));
+                window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: updatedForRider.callState }));
+              }
             }
           } else {
             const rawCall = localStorage.getItem('uber_active_call_state');
             const localCall = rawCall ? JSON.parse(rawCall) : null;
-            if (localCall && (localCall.status === 'ringing' || localCall.status === 'connected')) {
+            if (localCall && (localCall.status === 'ringing' || localCall.status === 'connected') && localCall.rideId === updatedForRider.id) {
               localStorage.removeItem('uber_active_call_state');
-              window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: { status: 'ended' } }));
+              window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: { status: 'ended', rideId: updatedForRider.id } }));
             }
           }
         } else if (

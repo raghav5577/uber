@@ -488,7 +488,6 @@ export function getActiveTrip(riderOrDriverId = null) {
       if (riderObj?.id && t.riderId === riderObj.id) return true;
       if (riderObj?.email && t.riderEmail && t.riderEmail.toLowerCase() === riderObj.email.toLowerCase()) return true;
       if (riderObj?.phone && t.riderPhone && cleanPhone(t.riderPhone) && cleanPhone(t.riderPhone) === cleanPhone(riderObj.phone)) return true;
-      if (riderObj?.name && t.riderName && t.riderName.trim().toLowerCase() === riderObj.name.trim().toLowerCase()) return true;
       return false;
     };
 

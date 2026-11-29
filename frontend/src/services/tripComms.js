@@ -68,9 +68,47 @@ export function sendChatMessage({ rideId, fromRole, senderId, senderName, target
 
 // In-App Voice Call Signaling
 
-export function initiateVoiceCall({ rideId, callerRole, callerId, callerName, callerPhone, callerVehicle, targetId }) {
+/**
+ * Strict Call Isolation: Verifies if a call event is explicitly destined for this entity/account.
+ * Prevents cross-account call bleeding between different riders or different fleet drivers.
+ */
+export function isCallForEntity(callState, { myId, myRole, currentRideId } = {}) {
+  if (!callState || callState.status === 'ended') return false;
+
+  // 1. If call is bound to a specific ride ID, it must match this entity's active ride
+  if (callState.rideId && currentRideId && callState.rideId !== currentRideId) {
+    return false;
+  }
+
+  // 2. If entity is the initiator of the call
+  if (callState.callerRole === myRole) {
+    if (myId && callState.callerId && callState.callerId !== myId) return false;
+    return true;
+  }
+
+  // 3. If entity is the targeted recipient
+  const targetRole = callState.targetRole || (callState.callerRole === 'rider' ? 'driver' : 'rider');
+  if (myRole && targetRole !== myRole) {
+    return false;
+  }
+
+  if (callState.targetId && myId) {
+    if (callState.targetId !== myId) return false;
+    return true;
+  }
+
+  // If targetId is omitted but rideId matches this entity's active ride
+  if (callState.rideId && currentRideId && callState.rideId === currentRideId) {
+    return true;
+  }
+
+  return false;
+}
+
+export function initiateVoiceCall({ rideId, callerRole, callerId, callerName, callerPhone, callerVehicle, targetRole, targetId }) {
   const activeT = getActiveTrip();
   const effectiveRideId = rideId || activeT?.id;
+  const effectiveTargetRole = targetRole || (callerRole === 'rider' ? 'driver' : 'rider');
 
   const callState = {
     status: 'ringing', // 'ringing' | 'connected' | 'ended'
@@ -80,6 +118,7 @@ export function initiateVoiceCall({ rideId, callerRole, callerId, callerName, ca
     callerName: callerName || (callerRole === 'rider' ? 'Rider Passenger' : 'Driver Partner'),
     callerPhone: callerPhone || '+91 98100 11223',
     callerVehicle: callerVehicle || '',
+    targetRole: effectiveTargetRole,
     targetId,
     startedAt: Date.now()
   };
