@@ -1,7 +1,8 @@
-export const API_BASE = import.meta.env.VITE_API_URL || (
-  typeof window !== 'undefined' && window.location.hostname.includes('vercel.app')
+// Universal API_BASE: On any HTTPS origin (e.g. uber.raghavv.dev or vercel.app), route via same-origin /api to avoid Mixed Content blocks
+export const API_BASE = (
+  typeof window !== 'undefined' && window.location.protocol === 'https:' && (!import.meta.env.VITE_API_URL || import.meta.env.VITE_API_URL.startsWith('http://'))
     ? `${window.location.origin}/api`
-    : 'http://3-110-169-18.sslip.io'
+    : (import.meta.env.VITE_API_URL || 'http://3-110-169-18.sslip.io')
 );
 export const WS_BASE = import.meta.env.VITE_WS_URL || 'ws://3-110-169-18.sslip.io/ws';
 
@@ -163,32 +164,57 @@ export async function completeRide(rideId, token) {
 }
 
 export function createRideWebSocket(token, onMessage, onError, onClose) {
-  const ws = new WebSocket(`${WS_BASE}?token=${token}`);
+  // If the page is loaded over HTTPS, modern browsers strictly prohibit unencrypted ws:// connections
+  const isHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
+  if (isHttps && WS_BASE.startsWith('ws://')) {
+    console.warn('[WebSocket] Insecure ws:// connection blocked on HTTPS origin. Safe fallback active.');
+    return {
+      send: () => {},
+      close: () => {},
+      readyState: 3,
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    };
+  }
 
-  ws.onopen = () => {
-    console.log('[WebSocket] Connected');
-  };
+  try {
+    const ws = new WebSocket(`${WS_BASE}?token=${token}`);
 
-  ws.onmessage = (event) => {
-    try {
-      const data = JSON.parse(event.data);
-      onMessage(data);
-    } catch (e) {
-      console.error('[WebSocket] Parse error:', e);
-    }
-  };
+    ws.onopen = () => {
+      console.log('[WebSocket] Connected');
+    };
 
-  ws.onerror = (err) => {
-    console.error('[WebSocket] Error:', err);
+    ws.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        onMessage(data);
+      } catch (e) {
+        console.error('[WebSocket] Parse error:', e);
+      }
+    };
+
+    ws.onerror = (err) => {
+      console.error('[WebSocket] Error:', err);
+      if (onError) onError(err);
+    };
+
+    ws.onclose = (evt) => {
+      console.log('[WebSocket] Closed:', evt);
+      if (onClose) onClose(evt);
+    };
+
+    return ws;
+  } catch (err) {
+    console.warn('[WebSocket] Exception during connection setup:', err.message);
     if (onError) onError(err);
-  };
-
-  ws.onclose = (evt) => {
-    console.log('[WebSocket] Closed:', evt);
-    if (onClose) onClose(evt);
-  };
-
-  return ws;
+    return {
+      send: () => {},
+      close: () => {},
+      readyState: 3,
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    };
+  }
 }
 
 // Database Persistence for Fleet Drivers & Riders (PostgreSQL / Supabase)
