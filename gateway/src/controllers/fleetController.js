@@ -428,7 +428,7 @@ exports.getAllActiveTrips = async (req, res, next) => {
          AND t.created_at > now() - INTERVAL '3 hours'
        ) OR (
          t.status IN ('completed', 'no-driver-found')
-         AND t.updated_at > now() - INTERVAL '2 minutes'
+         AND t.updated_at > now() - INTERVAL '15 seconds'
        )
        ORDER BY t.created_at DESC;`
     );
@@ -638,7 +638,7 @@ exports.clearActiveTrip = async (req, res, next) => {
   try {
     const { id } = req.params;
     await pool.query(
-      "UPDATE active_trips SET status = 'cancelled', updated_at = now() WHERE id = $1 AND status <> 'completed';",
+      "DELETE FROM active_trips WHERE id = $1;",
       [id]
     );
     res.json({ success: true });
