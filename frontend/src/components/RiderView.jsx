@@ -65,7 +65,8 @@ import ActiveChatModal from './ActiveChatModal';
 import {
   registerCommsWebSocket,
   initiateVoiceCall,
-  getActiveCallState
+  getActiveCallState,
+  isCallForEntity
 } from '../services/tripComms';
 
 // --- Custom Leaflet DivIcons (Zero 404 asset bugs, sharp high-DPI rendering) ---
@@ -904,10 +905,23 @@ export default function RiderView({
   const [chatOpen, setChatOpen] = useState(false);
 
   useEffect(() => {
-    const handleCallState = (e) => setCallState(e.detail);
+    const handleCallState = (e) => {
+      const call = e.detail;
+      if (!call || call.status === 'ended') {
+        setCallState(null);
+        return;
+      }
+      const myRiderId = activeRider?.id || currentRiderProfile?.id;
+      const myRideId = currentRideRef.current?.id;
+      if (isCallForEntity(call, { myId: myRiderId, myRole: 'rider', currentRideId: myRideId })) {
+        setCallState(call);
+      } else {
+        setCallState(null);
+      }
+    };
     window.addEventListener('uber_call_state_changed', handleCallState);
     return () => window.removeEventListener('uber_call_state_changed', handleCallState);
-  }, []);
+  }, [activeRider?.id, currentRide?.id]);
 
   // Ride History Modal state (Strictly isolated by rider account ID)
   const [showHistoryModal, setShowHistoryModal] = useState(false);
@@ -1646,18 +1660,21 @@ export default function RiderView({
 
         // Cross-Device Voice Call Synchronization for Rider
         if (remoteTrip?.callState) {
-          const rawCall = localStorage.getItem('uber_active_call_state');
-          const localCall = rawCall ? JSON.parse(rawCall) : null;
-          if (!localCall || localCall.status !== remoteTrip.callState.status || localCall.startedAt !== remoteTrip.callState.startedAt) {
-            localStorage.setItem('uber_active_call_state', JSON.stringify(remoteTrip.callState));
-            window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: remoteTrip.callState }));
+          const myRiderId = activeRiderRef.current?.id || latestLocal.riderId;
+          if (isCallForEntity(remoteTrip.callState, { myId: myRiderId, myRole: 'rider', currentRideId: latestLocal.id })) {
+            const rawCall = localStorage.getItem('uber_active_call_state');
+            const localCall = rawCall ? JSON.parse(rawCall) : null;
+            if (!localCall || localCall.status !== remoteTrip.callState.status || localCall.startedAt !== remoteTrip.callState.startedAt) {
+              localStorage.setItem('uber_active_call_state', JSON.stringify(remoteTrip.callState));
+              window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: remoteTrip.callState }));
+            }
           }
         } else {
           const rawCall = localStorage.getItem('uber_active_call_state');
           const localCall = rawCall ? JSON.parse(rawCall) : null;
-          if (localCall && (localCall.status === 'ringing' || localCall.status === 'connected')) {
+          if (localCall && (localCall.status === 'ringing' || localCall.status === 'connected') && localCall.rideId === latestLocal.id) {
             localStorage.removeItem('uber_active_call_state');
-            window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: { status: 'ended' } }));
+            window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: { status: 'ended', rideId: latestLocal.id } }));
           }
         }
 
@@ -2175,14 +2192,17 @@ export default function RiderView({
   };
 
   const handleCallDriver = () => {
+    if (!currentRide?.id) return;
+    const targetDriverId = currentRide.driverId || currentRide.driver?.id || activeDisplayDriver?.id;
     initiateVoiceCall({
-      rideId: currentRide?.id || 'live_ride',
+      rideId: currentRide.id,
       callerRole: 'rider',
-      callerId: activeRider?.id || 'rider_raghav',
-      callerName: activeRider?.name || 'Raghav Karnatak',
-      callerPhone: activeRider?.phone || '+91 98100 11223',
+      callerId: activeRider?.id || currentRiderProfile?.id || 'rider_user',
+      callerName: activeRider?.name || currentRiderProfile?.name || 'Rider',
+      callerPhone: activeRider?.phone || currentRiderProfile?.phone || '',
       callerVehicle: '',
-      targetId: activeDisplayDriver?.id || 'driver_103'
+      targetRole: 'driver',
+      targetId: targetDriverId
     });
     setShowCallToast(true);
     setTimeout(() => setShowCallToast(false), 3000);

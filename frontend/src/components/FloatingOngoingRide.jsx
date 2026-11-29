@@ -57,8 +57,7 @@ export default function FloatingOngoingRide() {
           if (!t || ['completed', 'cancelled', 'no-driver-found'].includes(t.status)) return false;
           if (rider.id && t.riderId === rider.id) return true;
           if (rider.email && t.riderEmail && t.riderEmail.toLowerCase() === rider.email.toLowerCase()) return true;
-          if (rider.phone && t.riderPhone && cleanPhone(t.riderPhone) === cleanPhone(rider.phone)) return true;
-          if (rider.name && t.riderName && t.riderName.trim().toLowerCase() === rider.name.trim().toLowerCase()) return true;
+          if (rider.phone && t.riderPhone && cleanPhone(t.riderPhone) && cleanPhone(t.riderPhone) === cleanPhone(rider.phone)) return true;
           return false;
         });
 

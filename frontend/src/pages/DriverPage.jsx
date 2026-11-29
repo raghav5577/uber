@@ -51,7 +51,8 @@ import ActiveChatModal from '../components/ActiveChatModal';
 import {
   registerCommsWebSocket,
   initiateVoiceCall,
-  getActiveCallState
+  getActiveCallState,
+  isCallForEntity
 } from '../services/tripComms';
 
 export default function DriverPage() {
@@ -64,7 +65,18 @@ export default function DriverPage() {
 
   useEffect(() => {
     const handleCallState = (e) => {
-      setCallState(e.detail);
+      const call = e.detail;
+      if (!call || call.status === 'ended') {
+        setCallState(null);
+        return;
+      }
+      const myDriverId = selectedDriverIdRef.current;
+      const myRideId = activeTripRef.current?.id;
+      if (isCallForEntity(call, { myId: myDriverId, myRole: 'driver', currentRideId: myRideId })) {
+        setCallState(call);
+      } else {
+        setCallState(null);
+      }
     };
     window.addEventListener('uber_call_state_changed', handleCallState);
     return () => window.removeEventListener('uber_call_state_changed', handleCallState);
@@ -472,18 +484,21 @@ export default function DriverPage() {
         }
 
         // Cross-Device Voice Call Synchronization for Driver
-        const activeDriverTrip = activeTripRef.current || (selectedDriverIdRef.current ? activeRemoteTrips.find((t) => t.driverId === selectedDriverIdRef.current) : null);
+        const myDriverId = selectedDriverIdRef.current;
+        const activeDriverTrip = activeTripRef.current || (myDriverId ? activeRemoteTrips.find((t) => t.driverId === myDriverId) : null);
         if (activeDriverTrip?.callState) {
-          const rawCall = localStorage.getItem('uber_active_call_state');
-          const localCall = rawCall ? JSON.parse(rawCall) : null;
-          if (!localCall || localCall.status !== activeDriverTrip.callState.status || localCall.startedAt !== activeDriverTrip.callState.startedAt) {
-            localStorage.setItem('uber_active_call_state', JSON.stringify(activeDriverTrip.callState));
-            window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: activeDriverTrip.callState }));
+          if (isCallForEntity(activeDriverTrip.callState, { myId: myDriverId, myRole: 'driver', currentRideId: activeDriverTrip.id })) {
+            const rawCall = localStorage.getItem('uber_active_call_state');
+            const localCall = rawCall ? JSON.parse(rawCall) : null;
+            if (!localCall || localCall.status !== activeDriverTrip.callState.status || localCall.startedAt !== activeDriverTrip.callState.startedAt) {
+              localStorage.setItem('uber_active_call_state', JSON.stringify(activeDriverTrip.callState));
+              window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: activeDriverTrip.callState }));
+            }
           }
         } else {
           const rawCall = localStorage.getItem('uber_active_call_state');
           const localCall = rawCall ? JSON.parse(rawCall) : null;
-          if (localCall && (localCall.status === 'ringing' || localCall.status === 'connected')) {
+          if (localCall && (localCall.status === 'ringing' || localCall.status === 'connected') && (!activeDriverTrip || localCall.rideId === activeDriverTrip.id)) {
             localStorage.removeItem('uber_active_call_state');
             window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: { status: 'ended' } }));
           }
@@ -1310,8 +1325,10 @@ export default function DriverPage() {
                         callerRole: 'driver',
                         callerId: activeDriver.id,
                         callerName: activeDriver.name,
+                        callerPhone: activeDriver.phone || '',
                         callerVehicle: `${activeDriver.vehicle} (${activeDriver.plate})`,
-                        targetId: activeTrip.riderId || 'rider_raghav'
+                        targetRole: 'rider',
+                        targetId: activeTrip.riderId
                       });
                     }}
                     className="p-2.5 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-white transition flex items-center space-x-1 cursor-pointer"
