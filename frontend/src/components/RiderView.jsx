@@ -1622,15 +1622,27 @@ export default function RiderView({
         }
 
         const latestLocal = currentRideRef.current;
-        const targetRiderId = activeRiderRef.current?.id || latestLocal?.riderId;
+        const activeRider = activeRiderRef.current;
+        const targetRiderId = activeRider?.id || latestLocal?.riderId;
         const currentTripId = latestLocal?.id || completedTripIdRef.current;
+
+        // Helper: check if a remote trip belongs to the current rider, even if riderId strings
+        // differ across devices (e.g. rider_user vs rider_raghav). Match by email or phone as fallback.
+        const cleanPhone = (p) => (p || '').replace(/\D/g, '').slice(-10);
+        const matchesRider = (rt) => {
+          if (!rt) return false;
+          if (targetRiderId && rt.riderId === targetRiderId) return true;
+          if (activeRider?.email && rt.riderEmail && rt.riderEmail.toLowerCase() === activeRider.email.toLowerCase()) return true;
+          if (activeRider?.phone && rt.riderPhone && cleanPhone(rt.riderPhone) && cleanPhone(rt.riderPhone) === cleanPhone(activeRider.phone)) return true;
+          return false;
+        };
 
         const remoteTrip =
           (currentTripId ? remoteTrips.find((rt) => rt?.id === currentTripId) : null) ||
-          (targetRiderId
+          (targetRiderId || activeRider
             ? remoteTrips.find(
                 (rt) =>
-                  rt?.riderId === targetRiderId &&
+                  matchesRider(rt) &&
                   !['cancelled', 'no-driver-found'].includes(rt.status)
               )
             : null);
@@ -1645,10 +1657,11 @@ export default function RiderView({
             const res = await syncRemoteActiveTrip(latestLocal);
             if (res?.trip?.id) seenRemoteTripIdRef.current = res.trip.id;
           } else if (
-            showCompletedModal ||
+            !showCompletedModal &&
             (latestLocal && ['accepted', 'arrived', 'in_progress', 'completed'].includes(latestLocal.status))
           ) {
             // The trip was finished or cleared on another device: cleanly return to Welcome screen!
+            // (Do NOT reset if the receipt modal is open — user must dismiss it manually.)
             handleFinishAndReset();
           }
           return;
@@ -2125,11 +2138,13 @@ export default function RiderView({
   // Synchronized cross-device trip finished / reset listener
   useEffect(() => {
     const handleUberRideReset = () => {
+      // Do NOT close the receipt modal on cross-device reset — user must dismiss it manually.
+      if (showCompletedModal) return;
       handleFinishAndReset();
     };
     window.addEventListener('uber_ride_reset', handleUberRideReset);
     return () => window.removeEventListener('uber_ride_reset', handleUberRideReset);
-  }, []);
+  }, [showCompletedModal]);
 
   // Fast-Forward Trip (Simulate arrival or on-trip progress to 100%)
   const handleFastForwardTrip = useCallback(() => {

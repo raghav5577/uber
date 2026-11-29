@@ -115,10 +115,23 @@ export default function RiderPage() {
         if (!rider) return;
 
         const cleanPhone = (p) => (p || '').replace(/\D/g, '').slice(-10);
+        // Build a set of trip IDs that belong to this rider locally, to allow cross-device riderId matching
+        const localRiderTripIds = new Set(
+          Object.values(map)
+            .filter((t) => t && (t.riderId === rider.id || (rider.email && t.riderEmail && t.riderEmail.toLowerCase() === rider.email.toLowerCase()) || (rider.phone && t.riderPhone && cleanPhone(t.riderPhone) === cleanPhone(rider.phone))))
+            .map((t) => t.id)
+            .filter(Boolean)
+        );
+
         const matchesCurrentRider = (t) => {
           if (!t) return false;
-          if (rider.id && (t.riderId === rider.id || t.id === rider.id)) return true;
+          // Primary: riderId matches directly
+          if (rider.id && t.riderId === rider.id) return true;
+          // Secondary: trip ID is known to belong to this rider (cross-device riderId mismatch guard)
+          if (t.id && localRiderTripIds.has(t.id)) return true;
+          // Tertiary: email match (most reliable cross-device identifier)
           if (rider.email && t.riderEmail && t.riderEmail.toLowerCase() === rider.email.toLowerCase()) return true;
+          // Quaternary: phone match
           if (rider.phone && t.riderPhone && cleanPhone(t.riderPhone) && cleanPhone(t.riderPhone) === cleanPhone(rider.phone)) return true;
           return false;
         };
@@ -148,7 +161,10 @@ export default function RiderPage() {
           }
           if (sharedRideRef.current) {
             setSharedRide(null);
-            window.dispatchEvent(new CustomEvent('uber_ride_reset', { detail: { riderId: rider.id } }));
+            // Only dispatch reset if the current ride is NOT already completed (receipt modal may be open)
+            if (sharedRideRef.current?.status !== 'completed') {
+              window.dispatchEvent(new CustomEvent('uber_ride_reset', { detail: { riderId: rider.id } }));
+            }
           }
         } else if (completedRemoteForRider) {
           if (!dismissedTripIdsRef.current.has(completedRemoteForRider.id)) {
@@ -238,7 +254,19 @@ export default function RiderPage() {
           localStorage.setItem('uber_active_trips_map', JSON.stringify(map));
         }
 
-        const updatedForRider = getActiveTrip(rider.id);
+        // getActiveTrip uses riderId equality, which may fail when remote trip was saved from
+        // another device with a different riderId string (e.g. rider_raghav vs rider_user).
+        // Fall back to scanning the map directly with the broader matchesCurrentRider predicate.
+        let updatedForRider = getActiveTrip(rider.id);
+        if (!updatedForRider) {
+          const mapValues = Object.values(map);
+          updatedForRider = mapValues.find((t) =>
+            t &&
+            !['completed', 'cancelled', 'no-driver-found'].includes(t.status) &&
+            !dismissedTripIdsRef.current.has(t.id) &&
+            matchesCurrentRider(t)
+          ) || null;
+        }
         if (updatedForRider && !dismissedTripIdsRef.current.has(updatedForRider.id)) {
           if (!sharedRideRef.current || sharedRideRef.current.id !== updatedForRider.id || sharedRideRef.current.status !== updatedForRider.status) {
             setSharedRide(updatedForRider);
