@@ -336,9 +336,10 @@ export default function DriverPage() {
                   completedAt: rt.completedAt || Date.now()
                 };
                 lastLocalMutationTsRef.current = Date.now();
-                setActiveTrip(completedTrip);
+                setActiveTrip(null);
+                activeTripRef.current = null;
                 setCompletedTripData(completedTrip);
-                setTripStep('completed');
+                setTripStep('idle');
                 setShowDriverCollectModal(true);
                 setDriverCollected(false);
                 setRiderRating(5);
@@ -438,9 +439,10 @@ export default function DriverPage() {
             completedAt: Date.now()
           };
           lastLocalMutationTsRef.current = Date.now();
-          setActiveTrip(completedTrip);
+          setActiveTrip(null);
+          activeTripRef.current = null;
           setCompletedTripData(completedTrip);
-          setTripStep('completed');
+          setTripStep('idle');
           setShowDriverCollectModal(true);
           setDriverCollected(false);
           setRiderRating(5);
@@ -523,13 +525,12 @@ export default function DriverPage() {
       // 1. Check if this specific driver is assigned to a trip
       const myTrip = getActiveTrip(selectedDriverId);
 
-      if (myTrip) {
+      if (myTrip && ['accepted', 'arrived', 'in_progress'].includes(myTrip.status)) {
         setActiveTrip(myTrip);
         setIncomingOffer(null);
         if (myTrip.status === 'accepted') setTripStep('arriving');
         else if (myTrip.status === 'arrived') setTripStep('otp');
         else if (myTrip.status === 'in_progress') setTripStep('on_trip');
-        else if (myTrip.status === 'completed') setTripStep('completed');
         return;
       }
 
@@ -589,7 +590,7 @@ export default function DriverPage() {
 
     // Check if newly selected driver has an active assigned trip or incoming offer
     const myTrip = getActiveTrip(driverId);
-    if (myTrip) {
+    if (myTrip && ['accepted', 'arrived', 'in_progress'].includes(myTrip.status)) {
       setActiveTrip(myTrip);
       setIncomingOffer(null);
       return;
@@ -787,11 +788,12 @@ export default function DriverPage() {
     const completed = { ...activeTrip, status: 'completed' };
 
     setCompletedTripData(completed);
-    setActiveTrip(completed);
+    setActiveTrip(null);
+    activeTripRef.current = null;
     addRideToHistory(completed);
     setPinInput('');
     setPinError('');
-    setTripStep('completed');
+    setTripStep('idle');
     setShowDriverCollectModal(true);
     setDriverCollected(false);
     setRiderRating(5);
@@ -1289,7 +1291,7 @@ export default function DriverPage() {
           )}
 
           {/* ACTIVE TRIP DISPATCH FLOW */}
-          {activeTrip ? (
+          {activeTrip && ['accepted', 'arrived', 'in_progress'].includes(activeTrip.status) ? (
             <div className="p-6 rounded-2xl bg-neutral-900 border border-neutral-800 shadow-xl space-y-6">
               {/* Trip Stage Banner */}
               <div className="flex items-center justify-between pb-4 border-b border-neutral-800">
