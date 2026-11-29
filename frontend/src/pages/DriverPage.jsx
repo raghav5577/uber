@@ -470,6 +470,24 @@ export default function DriverPage() {
             }
           }
         }
+
+        // Cross-Device Voice Call Synchronization for Driver
+        const activeDriverTrip = activeTripRef.current || (selectedDriverIdRef.current ? activeRemoteTrips.find((t) => t.driverId === selectedDriverIdRef.current) : null);
+        if (activeDriverTrip?.callState) {
+          const rawCall = localStorage.getItem('uber_active_call_state');
+          const localCall = rawCall ? JSON.parse(rawCall) : null;
+          if (!localCall || localCall.status !== activeDriverTrip.callState.status || localCall.startedAt !== activeDriverTrip.callState.startedAt) {
+            localStorage.setItem('uber_active_call_state', JSON.stringify(activeDriverTrip.callState));
+            window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: activeDriverTrip.callState }));
+          }
+        } else {
+          const rawCall = localStorage.getItem('uber_active_call_state');
+          const localCall = rawCall ? JSON.parse(rawCall) : null;
+          if (localCall && (localCall.status === 'ringing' || localCall.status === 'connected')) {
+            localStorage.removeItem('uber_active_call_state');
+            window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: { status: 'ended' } }));
+          }
+        }
       } catch (_) {}
     };
 

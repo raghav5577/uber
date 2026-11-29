@@ -20,4 +20,8 @@ router.post('/active-trips', jsonParser, ctrl.saveActiveTrip);
 router.patch('/active-trips/:id', jsonParser, ctrl.updateActiveTrip);
 router.delete('/active-trips/:id', ctrl.clearActiveTrip);
 
+// Cross-Device Voice Call Signaling
+router.post('/active-trips/:id/call', jsonParser, ctrl.setCallState);
+router.delete('/active-trips/:id/call', ctrl.endCallState);
+
 module.exports = router;

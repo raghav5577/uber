@@ -1,4 +1,7 @@
-// Real-Time Trip Communications Service: WebSocket + Cross-Tab Signaling for Voice Call & Chat
+// Real-Time Trip Communications Service: WebSocket + Cross-Device REST Signaling for Voice Call & Chat
+import { setRemoteTripCall, endRemoteTripCall } from './api';
+import { getActiveTrip } from './auth';
+
 const CHAT_STORAGE_PREFIX = 'uber_trip_chat_';
 const CALL_STATE_KEY = 'uber_active_call_state';
 
@@ -66,9 +69,12 @@ export function sendChatMessage({ rideId, fromRole, senderId, senderName, target
 // In-App Voice Call Signaling
 
 export function initiateVoiceCall({ rideId, callerRole, callerId, callerName, callerPhone, callerVehicle, targetId }) {
+  const activeT = getActiveTrip();
+  const effectiveRideId = rideId || activeT?.id;
+
   const callState = {
     status: 'ringing', // 'ringing' | 'connected' | 'ended'
-    rideId,
+    rideId: effectiveRideId,
     callerRole,
     callerId,
     callerName: callerName || (callerRole === 'rider' ? 'Rider Passenger' : 'Driver Partner'),
@@ -82,7 +88,12 @@ export function initiateVoiceCall({ rideId, callerRole, callerId, callerName, ca
     localStorage.setItem(CALL_STATE_KEY, JSON.stringify(callState));
   } catch (_) {}
 
-  // Send over WebSocket
+  // 1. Send via REST endpoint for 100% reliable cross-device delivery
+  if (effectiveRideId) {
+    setRemoteTripCall(effectiveRideId, callState).catch(() => {});
+  }
+
+  // 2. Send over WebSocket if available
   if (activeWebSocket && activeWebSocket.readyState === WebSocket.OPEN) {
     try {
       activeWebSocket.send(
@@ -102,23 +113,31 @@ export function initiateVoiceCall({ rideId, callerRole, callerId, callerName, ca
 
 export function acceptVoiceCall({ rideId, targetId }) {
   const current = getActiveCallState();
+  const activeT = getActiveTrip();
+  const effectiveRideId = rideId || current?.rideId || activeT?.id;
+
   const updated = {
     ...(current || {}),
     status: 'connected',
     connectedAt: Date.now(),
-    rideId
+    rideId: effectiveRideId
   };
 
   try {
     localStorage.setItem(CALL_STATE_KEY, JSON.stringify(updated));
   } catch (_) {}
 
+  // 1. Update on backend for cross-device notification
+  if (effectiveRideId) {
+    setRemoteTripCall(effectiveRideId, updated).catch(() => {});
+  }
+
   if (activeWebSocket && activeWebSocket.readyState === WebSocket.OPEN) {
     try {
       activeWebSocket.send(
         JSON.stringify({
           type: 'CALL_ACCEPT',
-          rideId,
+          rideId: effectiveRideId,
           targetId
         })
       );
@@ -131,6 +150,9 @@ export function acceptVoiceCall({ rideId, targetId }) {
 
 export function endVoiceCall({ rideId, targetId, reason = 'completed' } = {}) {
   const current = getActiveCallState();
+  const activeT = getActiveTrip();
+  const effectiveRideId = rideId || current?.rideId || activeT?.id;
+
   const updated = {
     ...(current || {}),
     status: 'ended',
@@ -142,12 +164,17 @@ export function endVoiceCall({ rideId, targetId, reason = 'completed' } = {}) {
     localStorage.removeItem(CALL_STATE_KEY);
   } catch (_) {}
 
+  // 1. Clear on backend for cross-device dismiss
+  if (effectiveRideId) {
+    endRemoteTripCall(effectiveRideId).catch(() => {});
+  }
+
   if (activeWebSocket && activeWebSocket.readyState === WebSocket.OPEN) {
     try {
       activeWebSocket.send(
         JSON.stringify({
           type: 'CALL_END',
-          rideId,
+          rideId: effectiveRideId,
           targetId,
           reason
         })
