@@ -1602,9 +1602,10 @@ export default function RiderView({
             const res = await syncRemoteActiveTrip(latestLocal);
             if (res?.trip?.id) seenRemoteTripIdRef.current = res.trip.id;
           } else if (
-            seenRemoteTripIdRef.current === latestLocal.id &&
-            latestLocal.status === 'in_progress'
+            ['accepted', 'arrived', 'in_progress'].includes(latestLocal.status) &&
+            (seenRemoteTripIdRef.current === latestLocal.id || Date.now() - (latestLocal.localSavedAt || latestLocal.acceptedAt || 0) > 3000)
           ) {
+            // Driver completed the trip remotely: show arrival/receipt modal immediately!
             saveActiveTrip(null, latestLocal.riderId || targetRiderId, false);
             triggerTripCompletedUI(latestLocal);
           }

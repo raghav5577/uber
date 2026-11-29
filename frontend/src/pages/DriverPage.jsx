@@ -309,6 +309,32 @@ export default function DriverPage() {
         remoteTrips.forEach((rt) => {
           if (!rt?.id) return;
           if (['completed', 'cancelled', 'no-driver-found'].includes(rt.status)) {
+            if (rt.status === 'completed') {
+              const currentActive = activeTripRef.current;
+              if (
+                currentActive &&
+                (currentActive.id === rt.id || currentActive.driverId === rt.driverId) &&
+                currentActive.status !== 'completed' &&
+                !showDriverCollectModalRef.current
+              ) {
+                const completedTrip = {
+                  ...currentActive,
+                  ...rt,
+                  status: 'completed',
+                  completedAt: rt.completedAt || Date.now()
+                };
+                lastLocalMutationTsRef.current = Date.now();
+                setActiveTrip(completedTrip);
+                setCompletedTripData(completedTrip);
+                setTripStep('completed');
+                setShowDriverCollectModal(true);
+                setDriverCollected(false);
+                setRiderRating(5);
+                playOfferAlertChime();
+                addRideToHistory(completedTrip);
+                creditDriverTripEarnings(selectedDriverIdRef.current, completedTrip.fare);
+              }
+            }
             if (map[rt.id]) {
               delete map[rt.id];
               changed = true;
@@ -383,6 +409,32 @@ export default function DriverPage() {
         if (changed) {
           localStorage.setItem('uber_active_trips_map', JSON.stringify(map));
           window.dispatchEvent(new CustomEvent('uber_trip_updated'));
+        }
+
+        // Check if an active trip on driver side was completed remotely by the rider
+        const currentActive = activeTripRef.current;
+        if (
+          currentActive &&
+          ['accepted', 'arrived', 'in_progress'].includes(currentActive.status) &&
+          !showDriverCollectModalRef.current &&
+          !remoteIds.has(currentActive.id) &&
+          Date.now() - (currentActive.localSavedAt || currentActive.acceptedAt || 0) > 3000
+        ) {
+          const completedTrip = {
+            ...currentActive,
+            status: 'completed',
+            completedAt: Date.now()
+          };
+          lastLocalMutationTsRef.current = Date.now();
+          setActiveTrip(completedTrip);
+          setCompletedTripData(completedTrip);
+          setTripStep('completed');
+          setShowDriverCollectModal(true);
+          setDriverCollected(false);
+          setRiderRating(5);
+          playOfferAlertChime();
+          addRideToHistory(completedTrip);
+          creditDriverTripEarnings(selectedDriverIdRef.current, completedTrip.fare);
         }
 
         // Immediately surface any unassigned searching/requested offer and play alert chime
