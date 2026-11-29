@@ -459,7 +459,13 @@ export function getAllActiveTrips() {
     const raw = localStorage.getItem(ACTIVE_TRIPS_MAP_KEY);
     if (!raw) {
       const single = localStorage.getItem(ACTIVE_TRIP_KEY);
-      return single ? [JSON.parse(single)] : [];
+      if (!single) return [];
+      try {
+        const parsed = JSON.parse(single);
+        return parsed && !['completed', 'cancelled', 'no-driver-found'].includes(parsed.status) ? [parsed] : [];
+      } catch {
+        return [];
+      }
     }
     const map = JSON.parse(raw);
     return Object.values(map).filter(

@@ -268,8 +268,7 @@ export default function RiderPage() {
         const matches =
           detail.riderId === r?.id ||
           (r?.email && detail.riderEmail && detail.riderEmail.toLowerCase() === r.email.toLowerCase()) ||
-          (r?.phone && detail.riderPhone && detail.riderPhone.replace(/\D/g, '') === r.phone.replace(/\D/g, '')) ||
-          (r?.name && detail.riderName && detail.riderName.toLowerCase() === r.name.toLowerCase());
+          (r?.phone && detail.riderPhone && detail.riderPhone.replace(/\D/g, '') === r.phone.replace(/\D/g, ''));
         if (matches) {
           setSharedRide(detail);
         }
@@ -308,6 +307,9 @@ export default function RiderPage() {
   };
 
   const handleRideCompleted = (completedTrip) => {
+    if (completedTrip?.riderId && currentRider?.id && completedTrip.riderId !== currentRider.id) {
+      return;
+    }
     saveActiveTrip(null, currentRider?.id, false);
     setSharedRide((prev) =>
       prev

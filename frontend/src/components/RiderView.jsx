@@ -1379,6 +1379,20 @@ export default function RiderView({
   const triggerTripCompletedUI = useCallback(
     (compData = {}, { notifyRemote = false, creditBackendDriver = false } = {}) => {
       const prevRide = currentRideRef.current;
+      const myRiderId = activeRiderRef.current?.id || currentRiderProfile?.id;
+      const myRideId = prevRide?.id;
+
+      // Strict Recipient Guard: Never show completion modal if this completed ride does not belong to this rider!
+      if (compData?.riderId && myRiderId && compData.riderId !== myRiderId) {
+        return;
+      }
+      if (compData?.id && myRideId && compData.id !== myRideId) {
+        return;
+      }
+      if (!prevRide && !compData?.id) {
+        return;
+      }
+
       const resolvedDriver =
         resolveDriverInfo(compData) || resolveDriverInfo(prevRide) || driverInfoRef.current;
       const finalFare =
@@ -1465,6 +1479,10 @@ export default function RiderView({
     }
 
     if (rideState.status === 'completed') {
+      const myRiderId = activeRiderRef.current?.id || currentRiderProfile?.id;
+      if (rideState.riderId && myRiderId && rideState.riderId !== myRiderId) {
+        return;
+      }
       triggerTripCompletedUI(rideState);
       return;
     }
@@ -2075,13 +2093,24 @@ export default function RiderView({
   useEffect(() => {
     const handleUberRideCompleted = (e) => {
       const comp = e.detail;
-      if (comp) {
+      if (!comp) return;
+
+      const myRiderId = activeRiderRef.current?.id || currentRiderProfile?.id;
+      const myRide = currentRideRef.current;
+      if (!myRide) return;
+
+      // Strict Recipient Verification: Completed trip MUST match this rider's active ride
+      const isMyCompletedTrip =
+        (comp.id && myRide.id && comp.id === myRide.id) ||
+        (comp.riderId && myRiderId && comp.riderId === myRiderId && (!comp.id || comp.id === myRide.id));
+
+      if (isMyCompletedTrip) {
         triggerTripCompletedUI(comp);
       }
     };
     window.addEventListener('uber_ride_completed', handleUberRideCompleted);
     return () => window.removeEventListener('uber_ride_completed', handleUberRideCompleted);
-  }, [triggerTripCompletedUI]);
+  }, [triggerTripCompletedUI, currentRiderProfile?.id]);
 
   // Fast-Forward Trip (Simulate arrival or on-trip progress to 100%)
   const handleFastForwardTrip = useCallback(() => {
