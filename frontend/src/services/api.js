@@ -1,4 +1,4 @@
-export const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:3000';
+export const API_BASE = import.meta.env.VITE_API_URL || 'http://3-110-169-18.sslip.io';
 export const WS_BASE = import.meta.env.VITE_WS_URL || (
   API_BASE.startsWith('https://')
     ? API_BASE.replace(/^https:\/\//, 'wss://') + '/ws'

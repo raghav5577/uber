@@ -25,24 +25,24 @@ const INITIAL_BASE_RIDER = {
 export function initAuthStorage() {
   const existingRidersRaw = localStorage.getItem(RIDERS_STORAGE_KEY);
   if (!existingRidersRaw) {
-    localStorage.setItem(RIDERS_STORAGE_KEY, JSON.stringify([INITIAL_BASE_RIDER]));
+    localStorage.setItem(RIDERS_STORAGE_KEY, JSON.stringify([]));
   } else {
     try {
       let riders = JSON.parse(existingRidersRaw);
-      // Cleanse any test garbage like vehicle plate numbers or auto-generated dummy accounts
+      // Cleanse any test garbage and purge legacy hardcoded mock rider
       if (Array.isArray(riders)) {
         riders = riders.filter((r) => {
           if (!r || typeof r !== 'object') return false;
+          if (r.id === 'rider_raghav') return false; // remove phantom base rider
           if (r.email?.includes('up-gzb-4471') || r.email?.includes('UP-GZB')) return false;
           if (r.id?.includes('UP-GZB')) return false;
           if (!r.email && !r.phone) return false;
           return true;
         });
-        if (riders.length === 0) riders = [INITIAL_BASE_RIDER];
         localStorage.setItem(RIDERS_STORAGE_KEY, JSON.stringify(riders));
       }
     } catch (_) {
-      localStorage.setItem(RIDERS_STORAGE_KEY, JSON.stringify([INITIAL_BASE_RIDER]));
+      localStorage.setItem(RIDERS_STORAGE_KEY, JSON.stringify([]));
     }
   }
 

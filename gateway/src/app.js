@@ -24,6 +24,7 @@ app.get('/health', (_req, res) => res.json({ service: 'gateway', ok: true }));
 app.use(rateLimiter);
 app.use('/auth', require('./routes/authRoutes')); // Public auth endpoints
 app.use('/fleet', require('./routes/fleetRoutes')); // Fleet & user DB persistence endpoints
+app.get('/users', require('./controllers/fleetController').getAllUsers); // Public users list endpoint
 app.use(authenticate);                             // Everything below requires valid JWT
 app.use(require('./routes/proxyRoutes'));           // Upstream reverse proxy
 app.use(notFound);
