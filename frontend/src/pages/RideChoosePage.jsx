@@ -25,11 +25,9 @@ import {
 import { LOCATIONS, VEHICLE_TIERS } from '../constants/locations';
 import { FLEET_DRIVERS, getDriverForTier, getDriverById } from '../constants/fleet';
 import { searchLocations } from '../services/geocoding';
-import { getFareEstimate, requestRide, updateDriverLocation, creditDriverTripEarnings } from '../services/api';
+import { getFareEstimate, requestRide, updateDriverLocation } from '../services/api';
 import {
   getCurrentRider,
-  saveActiveTrip,
-  getActiveTrip,
   addRideToHistory
 } from '../services/auth';
 
@@ -155,7 +153,7 @@ export default function RideChoosePage() {
   const [paymentMethod, setPaymentMethod] = useState('Cash');
 
   // Live Trip Session State
-  const [activeTrip, setActiveTrip] = useState(getActiveTrip());
+  const [activeTrip, setActiveTrip] = useState(null);
   const [rideStep, setRideStep] = useState('choose'); // 'choose' | 'matching' | 'arriving' | 'on_trip' | 'completed'
 
   // Route & ETA calculation
@@ -343,7 +341,6 @@ export default function RideChoosePage() {
     };
 
     setActiveTrip(newTrip);
-    saveActiveTrip(newTrip);
     setRideStep('matching');
 
     // Position driver near pickup
@@ -359,7 +356,6 @@ export default function RideChoosePage() {
     if (!activeTrip) return;
     const onTrip = { ...activeTrip, status: 'in_progress' };
     setActiveTrip(onTrip);
-    saveActiveTrip(onTrip);
     setRideStep('on_trip');
   };
 
@@ -367,18 +363,12 @@ export default function RideChoosePage() {
     if (!activeTrip) return;
     const completed = { ...activeTrip, status: 'completed' };
     setActiveTrip(completed);
-    saveActiveTrip(null);
     addRideToHistory(completed);
-    const targetDriverId = activeTrip.driverId || activeTrip.driver?.id;
-    if (targetDriverId) {
-      creditDriverTripEarnings(targetDriverId, activeTrip.fare).catch(() => {});
-    }
     setRideStep('completed');
   };
 
   const handleResetToBooking = () => {
     setActiveTrip(null);
-    saveActiveTrip(null);
     setRideStep('choose');
   };
 

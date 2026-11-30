@@ -50,23 +50,26 @@ import { searchLocations, searchLocalLocations, reverseGeocode } from '../servic
 import { saveActiveTrip, getActiveTrip, getRideHistory, addRideToHistory } from '../services/auth';
 import {
   getFareEstimate,
-  requestRide,
-  getRideDetails,
   createRideWebSocket,
-  creditDriverTripEarnings,
-  fetchRemoteActiveTrips,
   syncRemoteActiveTrip,
   updateRemoteActiveTrip,
-  deleteRemoteActiveTrip
+  completeFleetTrip,
+  deleteRemoteActiveTrip,
+  settleRemoteTrip,
+  invalidateTripSnapshot
 } from '../services/api';
+import { isOpenTrip, matchesRider } from '../services/tripState';
 import { playRideStartedChime, playOfferAlertChime } from '../services/sound';
 import ActiveCallModal from './ActiveCallModal';
+import { useTripCall } from '../services/useTripCall';
 import ActiveChatModal from './ActiveChatModal';
+import { TripMessageNotification, UnreadMessageBadge } from './TripMessageNotification';
+import { useTripMessageNotification } from '../services/useTripMessages';
 import {
   registerCommsWebSocket,
   initiateVoiceCall,
-  getActiveCallState,
-  isCallForEntity
+  refreshTripCall,
+  receiveChatMessage
 } from '../services/tripComms';
 
 // --- Custom Leaflet DivIcons (Zero 404 asset bugs, sharp high-DPI rendering) ---
@@ -542,6 +545,7 @@ function MapClickHandler({ mapPickMode, onLocationPicked }) {
 export default function RiderView({
   showHeader = false,
   token = '',
+  localDemo = false,
   riderId = null,
   activeRider: propActiveRider = null,
   isAuthenticated: propIsAuthenticated = false,
@@ -577,7 +581,7 @@ export default function RiderView({
   };
 
   // Canonical active rider derived from selected profile or prop
-  const activeRider = selectedRider || propActiveRider;
+  const activeRider = propActiveRider || selectedRider;
   const currentRiderProfile = activeRider;
 
   // Helper to reliably resolve a location by name (from query params, presets, or local registry)
@@ -675,8 +679,7 @@ export default function RiderView({
     return null;
   };
 
-  const resolvedInitialRiderId = propActiveRider?.id || riderId;
-  const initialTrip = rideState || (resolvedInitialRiderId ? getActiveTrip(resolvedInitialRiderId) : null);
+  const initialTrip = rideState;
 
   // Pickup & Dropoff State with query param resolution
   const [pickup, setPickup] = useState(() => {
@@ -866,6 +869,7 @@ export default function RiderView({
   // Animation interval refs
   const arrivalIntervalRef = useRef(null);
   const tripIntervalRef = useRef(null);
+  const fastForwardIntervalRef = useRef(null);
   const isFastForwardingRef = useRef(false);
 
   // Search debounce refs
@@ -884,7 +888,6 @@ export default function RiderView({
   );
   const hasCompletedTriggeredRef = useRef(initialTrip?.status === 'completed');
   const completedTripIdRef = useRef(initialTrip?.status === 'completed' ? (initialTrip.id || 'completed') : null);
-  const seenRemoteTripIdRef = useRef(null);
   const lastAcceptedChimeIdRef = useRef(null);
   const lastArrivedChimeIdRef = useRef(null);
   const currentRideRef = useRef(currentRide);
@@ -897,33 +900,23 @@ export default function RiderView({
   const onTripStateChangeRef = useRef(onTripStateChange);
   const onRideCompletedRef = useRef(onRideCompleted);
   const [showCompletedModal, setShowCompletedModal] = useState(false);
+  const [completionError, setCompletionError] = useState('');
+  const [completingTripId, setCompletingTripId] = useState(null);
+  const completingTripRef = useRef(null);
   const [hasPaid, setHasPaid] = useState(false);
   const [rating, setRating] = useState(5);
   const [selectedTip, setSelectedTip] = useState(0);
   const [feedbackTags, setFeedbackTags] = useState([]);
-  const [callState, setCallState] = useState(() => getActiveCallState());
+  const callState = useTripCall(currentRide?.id, currentRide?.riderId || activeRider?.id, 'rider');
   const [showShareToast, setShowShareToast] = useState(false);
   const [showCallToast, setShowCallToast] = useState(false);
-  const [chatOpen, setChatOpen] = useState(false);
-
-  useEffect(() => {
-    const handleCallState = (e) => {
-      const call = e.detail;
-      if (!call || call.status === 'ended') {
-        setCallState(null);
-        return;
-      }
-      const myRiderId = activeRider?.id || currentRiderProfile?.id;
-      const myRideId = currentRideRef.current?.id;
-      if (isCallForEntity(call, { myId: myRiderId, myRole: 'rider', currentRideId: myRideId })) {
-        setCallState(call);
-      } else {
-        setCallState(null);
-      }
-    };
-    window.addEventListener('uber_call_state_changed', handleCallState);
-    return () => window.removeEventListener('uber_call_state_changed', handleCallState);
-  }, [activeRider?.id, currentRide?.id]);
+  const [openChatId, setOpenChatId] = useState(null);
+  const chatRideId = isOpenTrip(currentRide) && currentRide.driverId ? currentRide.id : null;
+  const chatUserId = currentRide?.riderId || activeRider?.id;
+  const chatOpen = Boolean(chatRideId && chatRideId === openChatId);
+  const { unread, notice } = useTripMessageNotification({
+    rideId: chatRideId, userId: chatUserId, peerId: currentRide?.driverId, role: 'rider', chatOpen
+  });
 
   // Ride History Modal state (Strictly isolated by rider account ID)
   const [showHistoryModal, setShowHistoryModal] = useState(false);
@@ -1318,7 +1311,7 @@ export default function RiderView({
     return pricing ? pricing.price : Math.round((fareData?.fare || 220) * selectedTier.multiplier);
   }, [selectedTier, tierPricing, fareData]);
 
-  const receiptFare = Number(currentRide?.fare) > 0 ? Number(currentRide.fare) : calculatedFare;
+  const receiptFare = currentRide?.fare == null ? calculatedFare : Number(currentRide.fare);
   const baseFare = 30;
   const distanceCharge = Math.max(0, Math.round((fareData?.distanceKm || 12) * 12));
   const taxesAndFees = Math.max(0, receiptFare - baseFare - distanceCharge);
@@ -1377,38 +1370,19 @@ export default function RiderView({
     [pickup, dropoff, selectedTier, activeRider]
   );
 
-  // Unified idempotent completion handler (cross-device polling, WebSocket, tab event, fast-forward)
   const triggerTripCompletedUI = useCallback(
-    (compData = {}, { notifyRemote = false, creditBackendDriver = false } = {}) => {
+    (compData) => {
       const prevRide = currentRideRef.current;
-      const myRiderId = activeRiderRef.current?.id || currentRiderProfile?.id;
-      const myRideId = prevRide?.id;
-
-      // Strict Recipient Guard: Never show completion modal if this completed ride does not belong to this rider!
-      if (compData?.riderId && myRiderId && compData.riderId !== myRiderId) {
-        return;
-      }
-      if (compData?.id && myRideId && compData.id !== myRideId) {
-        return;
-      }
-      if (!prevRide && !compData?.id) {
-        return;
-      }
-
-      const tripId = compData?.id || compData?.rideId || prevRide?.id;
-
-      // Strict Idempotency: Prevent responding multiple times when the trip is over
-      if (tripId && completedTripIdRef.current === tripId && hasCompletedTriggeredRef.current) {
-        return;
-      }
-      if (tripId) {
-        completedTripIdRef.current = tripId;
-      }
+      const tripId = compData?.id;
+      if (!tripId || (prevRide && prevRide.id !== tripId) ||
+          (!localDemo && !matchesRider(compData, activeRiderRef.current))) return;
+      if (completedTripIdRef.current === tripId) return;
+      completedTripIdRef.current = tripId;
 
       const resolvedDriver =
         resolveDriverInfo(compData) || resolveDriverInfo(prevRide) || driverInfoRef.current;
       const finalFare =
-        Number(compData?.fare) || Number(prevRide?.fare) || calculatedFareRef.current || 150;
+        Number(compData.fare ?? prevRide?.fare ?? calculatedFareRef.current);
       const mergedCompleted = {
         ...(prevRide || {}),
         ...(compData || {}),
@@ -1436,31 +1410,27 @@ export default function RiderView({
         clearInterval(tripIntervalRef.current);
         tripIntervalRef.current = null;
       }
+      clearInterval(fastForwardIntervalRef.current);
+      fastForwardIntervalRef.current = null;
+      isFastForwardingRef.current = false;
+      setCompletionError('');
 
       if (resolvedDriver) setDriverInfo(resolvedDriver);
       setTripSubStatus('completed');
+      currentRideRef.current = mergedCompleted;
       setCurrentRide(mergedCompleted);
+      if (!localDemo) saveActiveTrip(mergedCompleted);
       setShowRideStartedModal(false);
       setShowCompletedModal(true);
 
       if (!hasCompletedTriggeredRef.current) {
         hasCompletedTriggeredRef.current = true;
-        setHasPaid(false);
+        setHasPaid(Boolean(compData.riderSettledAt));
+        if (compData.riderPayment?.method) setPaymentMethod(compData.riderPayment.method);
+        if (compData.riderPayment?.tip != null) setSelectedTip(compData.riderPayment.tip);
         playOfferAlertChime();
         onTripStateChangeRef.current?.('completed');
         recordTripInHistory(finalFare, mergedCompleted);
-        if (creditBackendDriver && resolvedDriver?.id) {
-          creditDriverTripEarnings(resolvedDriver.id, finalFare).catch(() => {});
-        }
-        if (notifyRemote && mergedCompleted.id) {
-          updateRemoteActiveTrip(mergedCompleted.id, {
-            status: 'completed',
-            fare: finalFare,
-            ...(resolvedDriver?.id
-              ? { driverId: resolvedDriver.id, driverName: resolvedDriver.name }
-              : {})
-          }).catch(() => {});
-        }
         if (onRideCompletedRef.current) {
           onRideCompletedRef.current({
             ...mergedCompleted,
@@ -1469,19 +1439,51 @@ export default function RiderView({
         }
       }
     },
-    [recordTripInHistory]
+    [recordTripInHistory, localDemo]
   );
+
+  const completeCurrentTrip = useCallback(async (tripId) => {
+    const trip = currentRideRef.current;
+    if (!trip || trip.id !== tripId || trip.status !== 'in_progress' ||
+        completingTripRef.current === tripId) return;
+    completingTripRef.current = tripId;
+    setCompletingTripId(tripId);
+    setCompletionError('');
+    try {
+      const completed = localDemo ? { ...trip, status: 'completed' } : await completeFleetTrip(trip);
+      if (currentRideRef.current?.id === tripId) triggerTripCompletedUI(completed);
+    } catch (err) {
+      if (currentRideRef.current?.id === tripId && currentRideRef.current.status === 'in_progress') {
+        setCompletionError(err.message);
+      }
+    } finally {
+      if (completingTripRef.current === tripId) {
+        completingTripRef.current = null;
+        setCompletingTripId(null);
+      }
+    }
+  }, [localDemo, triggerTripCompletedUI]);
+
+  useEffect(() => {
+    setCompletionError('');
+    return () => {
+      clearInterval(fastForwardIntervalRef.current);
+      fastForwardIntervalRef.current = null;
+      isFastForwardingRef.current = false;
+    };
+  }, [currentRide?.id]);
 
   // Sync external rideState prop if provided (from App.jsx or DriverView)
   useEffect(() => {
     if (!rideState) {
       hasTriggeredRideStartedRef.current = false;
       hasCompletedTriggeredRef.current = false;
-      seenRemoteTripIdRef.current = null;
       lastAcceptedChimeIdRef.current = null;
       lastArrivedChimeIdRef.current = null;
       setShowCompletedModal(false);
       setShowRideStartedModal(false);
+      setRidePin('');
+      currentRideRef.current = null;
       setCurrentRide(null);
       setDriverInfo(null);
       setCarPosition(null);
@@ -1490,10 +1492,6 @@ export default function RiderView({
     }
 
     if (rideState.status === 'completed') {
-      const myRiderId = activeRiderRef.current?.id || currentRiderProfile?.id;
-      if (rideState.riderId && myRiderId && rideState.riderId !== myRiderId) {
-        return;
-      }
       triggerTripCompletedUI(rideState);
       return;
     }
@@ -1514,7 +1512,18 @@ export default function RiderView({
       hasCompletedTriggeredRef.current = false;
     }
 
-    setCurrentRide((curr) => ({ ...(curr || {}), ...rideState }));
+    if (isNewRide) {
+      setShowCompletedModal(false);
+      setShowRideStartedModal(false);
+      setDriverInfo(null);
+      setRidePin(rideState.otp || rideState.pin || '');
+      setRouteIndex(0);
+      setRouteProgress(0);
+      setRouteCoordinates([]);
+      setCarPosition(null);
+    }
+    currentRideRef.current = isNewRide ? rideState : { ...prev, ...rideState };
+    setCurrentRide(currentRideRef.current);
 
     if (rideState.routeCoordinates && Array.isArray(rideState.routeCoordinates) && rideState.routeCoordinates.length > 0) {
       setRouteCoordinates(rideState.routeCoordinates);
@@ -1595,252 +1604,6 @@ export default function RiderView({
     }
   }, [rideState, triggerTripCompletedUI]);
 
-  // Active 1000ms cross-device real-time sync loop whenever currentRide or showCompletedModal exists
-  useEffect(() => {
-    if (
-      (!currentRide && !showCompletedModal) ||
-      ['cancelled', 'no-driver-found'].includes(currentRide?.status)
-    ) {
-      return;
-    }
-
-    let active = true;
-
-    const pollRemoteTrip = async () => {
-      const activeRide = currentRideRef.current;
-      if (
-        (!activeRide && !showCompletedModal) ||
-        ['cancelled', 'no-driver-found'].includes(activeRide?.status)
-      ) {
-        return;
-      }
-
-      try {
-        const remoteTrips = await fetchRemoteActiveTrips();
-        if (!active || !Array.isArray(remoteTrips) || fetchRemoteActiveTrips.lastOk === false) {
-          return;
-        }
-
-        const latestLocal = currentRideRef.current;
-        const activeRider = activeRiderRef.current;
-        const targetRiderId = activeRider?.id || latestLocal?.riderId;
-        const currentTripId = latestLocal?.id || completedTripIdRef.current;
-
-        // Helper: check if a remote trip belongs to the current rider, even if riderId strings
-        // differ across devices (e.g. rider_user vs rider_raghav). Match by email or phone as fallback.
-        const cleanPhone = (p) => (p || '').replace(/\D/g, '').slice(-10);
-        const matchesRider = (rt) => {
-          if (!rt) return false;
-          if (targetRiderId && rt.riderId === targetRiderId) return true;
-          if (activeRider?.email && rt.riderEmail && rt.riderEmail.toLowerCase() === activeRider.email.toLowerCase()) return true;
-          if (activeRider?.phone && rt.riderPhone && cleanPhone(rt.riderPhone) && cleanPhone(rt.riderPhone) === cleanPhone(activeRider.phone)) return true;
-          return false;
-        };
-
-        const remoteTrip =
-          (currentTripId ? remoteTrips.find((rt) => rt?.id === currentTripId) : null) ||
-          (targetRiderId || activeRider
-            ? remoteTrips.find(
-                (rt) =>
-                  matchesRider(rt) &&
-                  !['cancelled', 'no-driver-found'].includes(rt.status)
-              )
-            : null);
-
-        if (!remoteTrip) {
-          if (
-            latestLocal &&
-            (latestLocal.status === 'searching' || latestLocal.status === 'requested') &&
-            seenRemoteTripIdRef.current !== latestLocal.id &&
-            Date.now() - (latestLocal.localSavedAt || 0) > 1500
-          ) {
-            const res = await syncRemoteActiveTrip(latestLocal);
-            if (res?.trip?.id) seenRemoteTripIdRef.current = res.trip.id;
-          } else if (
-            !showCompletedModal &&
-            (latestLocal && ['accepted', 'arrived', 'in_progress', 'completed'].includes(latestLocal.status))
-          ) {
-            // The trip was finished or cleared on another device: cleanly return to Welcome screen!
-            // (Do NOT reset if the receipt modal is open — user must dismiss it manually.)
-            handleFinishAndReset();
-          }
-          return;
-        }
-
-        seenRemoteTripIdRef.current = remoteTrip.id;
-
-        if (remoteTrip.status === 'completed') {
-          saveActiveTrip(null, latestLocal.riderId || targetRiderId, false);
-          triggerTripCompletedUI(remoteTrip);
-          return;
-        }
-
-        if (remoteTrip.status === 'no-driver-found') {
-          saveActiveTrip(null, latestLocal.riderId || targetRiderId, false);
-          setCurrentRide((prev) => ({ ...(prev || {}), ...remoteTrip, status: 'no-driver-found' }));
-          onTripStateChangeRef.current?.('no-driver-found');
-          return;
-        }
-
-        if (remoteTrip.status === 'cancelled') {
-          saveActiveTrip(null, latestLocal.riderId || targetRiderId, false);
-          if (arrivalIntervalRef.current) {
-            clearInterval(arrivalIntervalRef.current);
-            arrivalIntervalRef.current = null;
-          }
-          if (tripIntervalRef.current) {
-            clearInterval(tripIntervalRef.current);
-            tripIntervalRef.current = null;
-          }
-          setCurrentRide(null);
-          setDriverInfo(null);
-          setCarPosition(null);
-          setTripSubStatus('arriving');
-          return;
-        }
-
-        // Cross-Device Voice Call Synchronization for Rider
-        if (remoteTrip?.callState) {
-          const myRiderId = activeRiderRef.current?.id || latestLocal.riderId;
-          if (isCallForEntity(remoteTrip.callState, { myId: myRiderId, myRole: 'rider', currentRideId: latestLocal.id })) {
-            const rawCall = localStorage.getItem('uber_active_call_state');
-            const localCall = rawCall ? JSON.parse(rawCall) : null;
-            if (!localCall || localCall.status !== remoteTrip.callState.status || localCall.startedAt !== remoteTrip.callState.startedAt) {
-              localStorage.setItem('uber_active_call_state', JSON.stringify(remoteTrip.callState));
-              window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: remoteTrip.callState }));
-            }
-          }
-        } else {
-          const rawCall = localStorage.getItem('uber_active_call_state');
-          const localCall = rawCall ? JSON.parse(rawCall) : null;
-          if (localCall && (localCall.status === 'ringing' || localCall.status === 'connected') && localCall.rideId === latestLocal.id) {
-            localStorage.removeItem('uber_active_call_state');
-            window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: { status: 'ended', rideId: latestLocal.id } }));
-          }
-        }
-
-        const remoteRank = TRIP_STATUS_RANK[remoteTrip.status] || 0;
-        const localRank = TRIP_STATUS_RANK[latestLocal.status] || 0;
-        if (remoteRank < localRank) {
-          return;
-        }
-
-        if (
-          remoteTrip.status === 'accepted' ||
-          remoteTrip.status === 'arrived' ||
-          remoteTrip.status === 'in_progress'
-        ) {
-          const nextDriver = resolveDriverInfo(
-            remoteTrip,
-            remoteTrip.tier || latestLocal.tier || selectedTierRef.current?.id
-          );
-          const needsStateUpdate =
-            latestLocal.status !== remoteTrip.status ||
-            latestLocal.driverId !== nextDriver?.id ||
-            latestLocal.driverName !== nextDriver?.name ||
-            !driverInfoRef.current ||
-            driverInfoRef.current.id !== nextDriver?.id;
-
-          if (!needsStateUpdate) return;
-
-          const updatedRide = {
-            ...latestLocal,
-            ...remoteTrip,
-            pin: remoteTrip.pin || remoteTrip.otp || latestLocal.pin || latestLocal.otp,
-            otp: remoteTrip.otp || remoteTrip.pin || latestLocal.otp || latestLocal.pin,
-            routeCoordinates:
-              (Array.isArray(remoteTrip.routeCoordinates) && remoteTrip.routeCoordinates.length > 0
-                ? remoteTrip.routeCoordinates
-                : latestLocal.routeCoordinates) || null,
-            ...(nextDriver
-              ? {
-                  driver: nextDriver,
-                  driverId: nextDriver.id,
-                  driverName: nextDriver.name,
-                  vehicle: nextDriver.vehicle,
-                  plate: nextDriver.plate,
-                  phone: nextDriver.phone,
-                  rating: nextDriver.rating
-                }
-              : {})
-          };
-
-          if (nextDriver) setDriverInfo(nextDriver);
-          if (updatedRide.otp || updatedRide.pin) {
-            setRidePin(updatedRide.otp || updatedRide.pin);
-          }
-          setCurrentRide(updatedRide);
-          saveActiveTrip(updatedRide, updatedRide.riderId || targetRiderId, false);
-
-          if (remoteTrip.status === 'accepted') {
-            setTripSubStatus('arriving');
-            onTripStateChangeRef.current?.('accepted');
-            if (lastAcceptedChimeIdRef.current !== remoteTrip.id) {
-              lastAcceptedChimeIdRef.current = remoteTrip.id;
-              playOfferAlertChime();
-            }
-          } else if (remoteTrip.status === 'arrived') {
-            if (arrivalIntervalRef.current) {
-              clearInterval(arrivalIntervalRef.current);
-              arrivalIntervalRef.current = null;
-            }
-            setTripSubStatus('arrived');
-            if (pickupRef.current?.lat && pickupRef.current?.lng) {
-              setCarPosition({
-                lat: pickupRef.current.lat + 0.0002,
-                lng: pickupRef.current.lng + 0.0002
-              });
-            }
-            onTripStateChangeRef.current?.('arrived');
-            if (lastArrivedChimeIdRef.current !== remoteTrip.id) {
-              lastArrivedChimeIdRef.current = remoteTrip.id;
-              playOfferAlertChime();
-            }
-          } else if (remoteTrip.status === 'in_progress') {
-            if (arrivalIntervalRef.current) {
-              clearInterval(arrivalIntervalRef.current);
-              arrivalIntervalRef.current = null;
-            }
-            setTripSubStatus('on_trip');
-            onTripStateChangeRef.current?.('in_progress');
-            if (!hasTriggeredRideStartedRef.current) {
-              hasTriggeredRideStartedRef.current = true;
-              playRideStartedChime();
-              setShowRideStartedModal(true);
-            }
-          }
-        }
-      } catch (_) {}
-    };
-
-    pollRemoteTrip();
-    const interval = setInterval(pollRemoteTrip, 1000);
-    return () => {
-      active = false;
-      clearInterval(interval);
-    };
-  }, [currentRide?.id, currentRide?.status, triggerTripCompletedUI]);
-
-  // Real-time synchronization of cross-tab ride started event
-  useEffect(() => {
-    const handleUberRideStarted = (e) => {
-      setTripSubStatus('on_trip');
-      setCurrentRide((prev) => ({
-        ...(prev || {}),
-        ...(e.detail || {}),
-        status: 'in_progress'
-      }));
-      onTripStateChange?.('in_progress');
-      if (!hasTriggeredRideStartedRef.current) {
-        hasTriggeredRideStartedRef.current = true;
-        playRideStartedChime();
-        setShowRideStartedModal(true);
-      }
-    };
-    window.addEventListener('uber_ride_started', handleUberRideStarted);
-    return () => window.removeEventListener('uber_ride_started', handleUberRideStarted);
-  }, [onTripStateChange]);
-
   // Auto dismiss Ride Started popup after 6 seconds
   useEffect(() => {
     if (showRideStartedModal) {
@@ -1865,6 +1628,7 @@ export default function RiderView({
     if (!token) return;
 
     let active = true;
+    setWsConnected(false);
     const ws = createRideWebSocket(
       token,
       (event) => {
@@ -1875,85 +1639,16 @@ export default function RiderView({
           setWsConnected(true);
         }
 
-        if (event.type === 'INCOMING_CALL' || event.type === 'CALL_INITIATE') {
-          window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: { ...event, status: 'ringing' } }));
-        } else if (event.type === 'CALL_CONNECTED' || event.type === 'CALL_ACCEPT') {
-          window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: { ...event, status: 'connected' } }));
-        } else if (event.type === 'CALL_ENDED' || event.type === 'CALL_END') {
-          window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: { status: 'ended' } }));
-        } else if (event.type === 'CHAT_MESSAGE') {
-          window.dispatchEvent(new CustomEvent('uber_chat_message', { detail: event }));
+        refreshTripCall(event, currentRideRef.current?.id);
+        if (event.type === 'CHAT_MESSAGE') {
+          receiveChatMessage(event);
         }
 
-        if (event.type === 'RIDE_ACCEPTED' || event.type === 'RIDE_OFFER_ACCEPTED') {
-          const assignedDriverId = event.data?.driverId || event.driverId;
-          const assignedDriver = resolveDriverInfo(
-            {
-              ...(event.data || {}),
-              driverId: assignedDriverId,
-              tier: selectedTierId
-            },
-            selectedTierId
-          );
-
-          setCurrentRide((prev) => ({
-            ...(prev || {}),
-            id: event.data?.rideId || event.rideId || prev?.id,
-            status: 'accepted',
-            driverId: assignedDriver.id,
-            driverName: assignedDriver.name,
-            driver: assignedDriver
-          }));
-          setDriverInfo(assignedDriver);
-          setTripSubStatus('arriving');
-          if (lastAcceptedChimeIdRef.current !== (event.data?.rideId || event.rideId || currentRideRef.current?.id)) {
-            lastAcceptedChimeIdRef.current = event.data?.rideId || event.rideId || currentRideRef.current?.id;
-            playOfferAlertChime();
-          }
-          onTripStateChange?.('accepted');
-        }
-
-        if (event.type === 'TRIP_STARTED' || event.type === 'RIDE_IN_PROGRESS' || event.type === 'RIDE_STARTED') {
-          setTripSubStatus('on_trip');
-          setCurrentRide((prev) => ({
-            ...(prev || {}),
-            ...(event.data || {}),
-            status: 'in_progress'
-          }));
-          onTripStateChange?.('in_progress');
-          if (!hasTriggeredRideStartedRef.current) {
-            hasTriggeredRideStartedRef.current = true;
-            playRideStartedChime();
-            setShowRideStartedModal(true);
-          }
-        }
-
-        if (event.type === 'DRIVER_LOCATION' || event.type === 'LOCATION_UPDATE') {
-          const { lat, lng } = event.data || event;
-          if (lat && lng) {
-            setCarPosition((prev) => {
-              if (prev) {
-                const b = calculateBearing(prev.lat, prev.lng, lat, lng);
-                setCarBearing(b);
-              }
-              return { lat, lng };
-            });
-          }
-        }
-
-        if (event.type === 'RIDE_COMPLETED') {
-          triggerTripCompletedUI({
-            ...(event.data || {}),
-            rideId: event.data?.rideId || currentRideRef.current?.id,
-            fare: event.data?.fare || currentRideRef.current?.fare
-          });
-        }
-
-        if (event.type === 'NO_DRIVER_FOUND' || event.title?.includes('No drivers')) {
-          setCurrentRide((prev) => ({
-            ...(prev || {}),
-            status: 'no-driver-found'
-          }));
+        const rideId = event.data?.rideId || event.rideId;
+        if (rideId && rideId === currentRideRef.current?.id &&
+            ['RIDE_ACCEPTED', 'RIDE_ARRIVED', 'TRIP_STARTED', 'RIDE_COMPLETED',
+             'NO_DRIVER_FOUND', 'RIDE_CANCELLED'].includes(event.type)) {
+          invalidateTripSnapshot();
         }
       },
       () => setWsConnected(false),
@@ -1962,7 +1657,6 @@ export default function RiderView({
 
     wsRef.current = ws;
     registerCommsWebSocket(ws);
-    setWsConnected(true);
 
     return () => {
       active = false;
@@ -1970,7 +1664,7 @@ export default function RiderView({
         ws.close();
       } catch (_) {}
     };
-  }, [token, currentRide?.id, onTripStateChange, selectedTierId, triggerTripCompletedUI]);
+  }, [token]);
 
   // Request Ride Handler (Transitions from Choosing to Finding Driver)
   const handleRequestRide = async () => {
@@ -1989,195 +1683,112 @@ export default function RiderView({
     setRequestingRide(true);
     setFareError(null);
 
-    // Reset per-ride notification & completion guards
-    hasTriggeredRideStartedRef.current = false;
-    hasCompletedTriggeredRef.current = false;
-    seenRemoteTripIdRef.current = null;
-    lastAcceptedChimeIdRef.current = null;
-    lastArrivedChimeIdRef.current = null;
-
-    // 1. Generate synchronized 4-digit PIN OTP
-    const generatedPin = Math.floor(1000 + Math.random() * 9000).toString();
-    setRidePin(generatedPin);
-
-    // 2. Compatible drivers for selected tier (broadcast to all)
-    const compatibleDrivers = getDriversForTier(selectedTier.id);
-    setDriverInfo(null);
+    const pin = String(Math.floor(1000 + Math.random() * 9000));
+    const id = globalThis.crypto?.randomUUID?.() || 'ride_' + Date.now() + '_' + Math.random().toString(36).slice(2);
+    const candidate = {
+      id,
+      tier: selectedTier.id,
+      status: 'searching',
+      fare: calculatedFare,
+      eta: (fareData?.eta || 10) + selectedTier.etaOffset,
+      source: pickup,
+      destination: dropoff,
+      otp: pin,
+      pin,
+      routeCoordinates: routeCoordinates?.length ? routeCoordinates : generateRoadSnappedRoute(pickup, dropoff),
+      riderName: currentRiderProfile.name,
+      riderId: currentRiderProfile.id,
+      riderEmail: currentRiderProfile.email,
+      riderPhone: currentRiderProfile.phone,
+      riderRating: currentRiderProfile.rating
+    };
 
     try {
-      let createdRide;
-      if (token && fareData?.fareId && !fareData.fareId.startsWith('sim_fare_') && !fareData.fareId.startsWith('sim_init')) {
-        createdRide = await requestRide(fareData.fareId, token);
-      } else {
-        createdRide = {
-          id: `ride_${Date.now()}`,
-          status: 'searching',
-          fare: calculatedFare,
-          eta: (fareData?.eta || 10) + selectedTier.etaOffset,
-          tier: selectedTier.id,
-          source: pickup,
-          destination: dropoff
-        };
+      const result = localDemo ? { trip: candidate } : await syncRemoteActiveTrip(candidate);
+      if (!result?.trip) {
+        setFareError(result?.error || 'Could not book the ride. Please try again.');
+        return;
       }
-
-      const activeRideObj = {
-        ...createdRide,
-        id: createdRide?.id || `ride_${Date.now()}`,
-        tier: selectedTier.id,
-        status: 'searching',
-        fare: calculatedFare,
-        eta: (fareData?.eta || 10) + selectedTier.etaOffset,
-        source: pickup,
-        destination: dropoff,
-        otp: generatedPin,
-        pin: generatedPin,
-        routeCoordinates: (routeCoordinates && routeCoordinates.length > 0) ? routeCoordinates : generateRoadSnappedRoute(pickup, dropoff),
-        driver: null,
-        driverId: null,
-        driverName: null,
-        compatibleDriverIds: compatibleDrivers.map((d) => d.id),
-        riderName: currentRiderProfile?.name || 'Rider',
-        riderId: currentRiderProfile?.id || 'rider_user',
-        riderEmail: currentRiderProfile?.email || '',
-        riderPhone: currentRiderProfile?.phone || '',
-        riderRating: currentRiderProfile?.rating || '5.00 ★',
-        localSavedAt: Date.now()
-      };
-
-      setCurrentRide(activeRideObj);
-      saveActiveTrip(activeRideObj, activeRideObj.riderId, false);
-      if (onRideCreated) onRideCreated(activeRideObj);
-      syncRemoteActiveTrip(activeRideObj)
-        .then((res) => {
-          if (res?.trip?.id) seenRemoteTripIdRef.current = res.trip.id;
-        })
-        .catch(() => {});
-    } catch (err) {
-      console.warn('[RiderView requestRide Warning]', err);
-      // Fallback local broadcast
-      const fallbackRide = {
-        id: `ride_${Date.now()}`,
-        tier: selectedTier.id,
-        status: 'searching',
-        fare: calculatedFare,
-        eta: (fareData?.eta || 10) + selectedTier.etaOffset,
-        source: pickup,
-        destination: dropoff,
-        otp: generatedPin,
-        pin: generatedPin,
-        routeCoordinates: (routeCoordinates && routeCoordinates.length > 0) ? routeCoordinates : generateRoadSnappedRoute(pickup, dropoff),
-        driver: null,
-        driverId: null,
-        driverName: null,
-        compatibleDriverIds: compatibleDrivers.map((d) => d.id),
-        riderName: selectedRider?.name || currentRiderProfile?.name || 'Rider',
-        riderId: selectedRider?.id || currentRiderProfile?.id || 'rider_user',
-        riderEmail: selectedRider?.email || currentRiderProfile?.email || '',
-        riderPhone: selectedRider?.phone || currentRiderProfile?.phone || '',
-        riderRating: selectedRider?.rating || currentRiderProfile?.rating || '5.00 ★',
-        localSavedAt: Date.now()
-      };
-      setCurrentRide(fallbackRide);
-      saveActiveTrip(fallbackRide, fallbackRide.riderId, false);
-      if (onRideCreated) onRideCreated(fallbackRide);
-      syncRemoteActiveTrip(fallbackRide)
-        .then((res) => {
-          if (res?.trip?.id) seenRemoteTripIdRef.current = res.trip.id;
-        })
-        .catch(() => {});
+      if (activeRiderRef.current?.id !== currentRiderProfile.id) return;
+      const created = { ...candidate, ...result.trip };
+      hasTriggeredRideStartedRef.current = false;
+      hasCompletedTriggeredRef.current = false;
+      setDriverInfo(null);
+      setRidePin(created.pin);
+      currentRideRef.current = created;
+      setCurrentRide(created);
+      if (!localDemo) saveActiveTrip(created);
+      onRideCreated?.(created);
     } finally {
       setRequestingRide(false);
     }
   };
 
-  // Cancel ride handler
-  const handleCancelRide = () => {
-    if (arrivalIntervalRef.current) clearInterval(arrivalIntervalRef.current);
-    if (tripIntervalRef.current) clearInterval(tripIntervalRef.current);
-    if (currentRide?.id) {
-      deleteRemoteActiveTrip(currentRide.id);
-      saveActiveTrip(null, currentRide.riderId, false);
-    }
-    hasTriggeredRideStartedRef.current = false;
-    hasCompletedTriggeredRef.current = false;
-    seenRemoteTripIdRef.current = null;
-    lastAcceptedChimeIdRef.current = null;
-    lastArrivedChimeIdRef.current = null;
-    setCurrentRide(null);
-    setDriverInfo(null);
-    setCarPosition(null);
-    setTripSubStatus('arriving');
-    setRouteProgress(0);
-    setRouteIndex(0);
-    onRideReset?.();
+  const handleCancelRide = async () => {
+    const trip = currentRideRef.current;
+    if (!trip) return;
+    const result = localDemo ? { trip: { ...trip, status: 'cancelled' } } : await deleteRemoteActiveTrip(trip.id);
+    if (result?.trip?.status !== 'cancelled') return;
+    if (!localDemo) saveActiveTrip(result.trip);
+    if (currentRideRef.current?.id === trip.id) handleFinishAndReset();
   };
 
-  // Synchronized cross-window and in-window ride completed listener
-  useEffect(() => {
-    const handleUberRideCompleted = (e) => {
-      const comp = e.detail;
-      if (!comp) return;
-
-      const myRiderId = activeRiderRef.current?.id || currentRiderProfile?.id;
-      const myRide = currentRideRef.current;
-      if (!myRide) return;
-
-      // Strict Recipient Verification: Completed trip MUST match this rider's active ride
-      const isMyCompletedTrip =
-        (comp.id && myRide.id && comp.id === myRide.id) ||
-        (comp.riderId && myRiderId && comp.riderId === myRiderId && (!comp.id || comp.id === myRide.id));
-
-      if (isMyCompletedTrip) {
-        triggerTripCompletedUI(comp);
-      }
-    };
-    window.addEventListener('uber_ride_completed', handleUberRideCompleted);
-    return () => window.removeEventListener('uber_ride_completed', handleUberRideCompleted);
-  }, [triggerTripCompletedUI, activeRider?.id]);
-
-  // Synchronized cross-device trip finished / reset listener
-  useEffect(() => {
-    const handleUberRideReset = () => {
-      // Do NOT close the receipt modal on cross-device reset — user must dismiss it manually.
-      if (showCompletedModal) return;
-      handleFinishAndReset();
-    };
-    window.addEventListener('uber_ride_reset', handleUberRideReset);
-    return () => window.removeEventListener('uber_ride_reset', handleUberRideReset);
-  }, [showCompletedModal]);
-
   // Fast-Forward Trip (Simulate arrival or on-trip progress to 100%)
-  const handleFastForwardTrip = useCallback(() => {
-    isFastForwardingRef.current = true;
+  const handleFastForwardTrip = useCallback(async () => {
+    const trip = currentRideRef.current;
+    if (!trip) return;
+    const advance = async (status) => {
+      if (localDemo) return { ...trip, status };
+      return (await updateRemoteActiveTrip(trip.id, {
+        status, driverId: trip.driverId, pin: trip.pin || trip.otp
+      }))?.trip;
+    };
 
     if (tripSubStatus === 'arriving') {
+      const arrived = await advance('arrived');
+      if (arrived?.status !== 'arrived' || currentRideRef.current?.id !== trip.id) return;
       if (arrivalIntervalRef.current) clearInterval(arrivalIntervalRef.current);
       setTripSubStatus('arrived');
-      setCurrentRide((prev) => ({ ...(prev || {}), status: 'arrived' }));
+      currentRideRef.current = arrived;
+      setCurrentRide(arrived);
+      if (!localDemo) saveActiveTrip(arrived);
       onTripStateChange?.('arrived');
       setCarPosition({ lat: pickup.lat + 0.0003, lng: pickup.lng + 0.0003 });
       return;
     }
 
     if (tripSubStatus === 'arrived' || tripSubStatus === 'on_trip' || currentRide?.status === 'in_progress') {
+      const started = trip.status === 'in_progress' ? trip : await advance('in_progress');
+      if (started?.status !== 'in_progress' || currentRideRef.current?.id !== trip.id ||
+          isFastForwardingRef.current || completingTripRef.current === trip.id) return;
+      isFastForwardingRef.current = true;
+      setCompletionError('');
       if (tripIntervalRef.current) clearInterval(tripIntervalRef.current);
       setTripSubStatus('on_trip');
-      setCurrentRide((prev) => ({ ...(prev || {}), status: 'in_progress' }));
+      currentRideRef.current = started;
+      setCurrentRide(started);
+      if (!localDemo) saveActiveTrip(started);
       onTripStateChange?.('in_progress');
 
-      if (!routeCoordinates || routeCoordinates.length === 0) {
-        setRouteCoordinates(generateRoadSnappedRoute(pickup, dropoff || LOCATIONS[2]));
-      }
+      const points = routeCoordinates?.length > 1
+        ? routeCoordinates
+        : generateRoadSnappedRoute(pickup, dropoff || LOCATIONS[2]);
 
       let cur = routeIndex;
-      const totalPoints = routeCoordinates.length || 45;
+      const totalPoints = points.length;
       const stepJump = Math.max(2, Math.floor(totalPoints / 8));
 
       const fastInterval = setInterval(() => {
+        if (currentRideRef.current?.id !== trip.id || currentRideRef.current.status !== 'in_progress') {
+          clearInterval(fastInterval);
+          fastForwardIntervalRef.current = null;
+          isFastForwardingRef.current = false;
+          return;
+        }
         cur += stepJump;
-        if (cur < totalPoints - 1 && routeCoordinates[cur]) {
-          const [cLat, cLng] = routeCoordinates[cur];
-          const [nLat, nLng] = routeCoordinates[cur + 1];
+        if (cur < totalPoints - 1 && points[cur]) {
+          const [cLat, cLng] = points[cur];
+          const [nLat, nLng] = points[cur + 1];
           const bearing = calculateBearing(cLat, cLng, nLat, nLng);
 
           setCarPosition({ lat: cLat, lng: cLng });
@@ -2194,20 +1805,19 @@ export default function RiderView({
           setLiveSpeedKmh(75);
         } else {
           clearInterval(fastInterval);
+          fastForwardIntervalRef.current = null;
           isFastForwardingRef.current = false;
-          const lastPoint = routeCoordinates[totalPoints - 1] || [dropoff?.lat || 28.4735, dropoff?.lng || 77.5132];
+          const lastPoint = points[totalPoints - 1] || [dropoff?.lat || 28.4735, dropoff?.lng || 77.5132];
           setCarPosition({ lat: lastPoint[0], lng: lastPoint[1] });
           setRouteProgress(100);
           setRemainingDistanceKm(0);
           setRemainingMinutes(0);
           setLiveSpeedKmh(0);
 
-          triggerTripCompletedUI(
-            { id: currentRideRef.current?.id, fare: receiptFare },
-            { notifyRemote: true, creditBackendDriver: true }
-          );
+          completeCurrentTrip(trip.id);
         }
       }, 70);
+      fastForwardIntervalRef.current = fastInterval;
     }
   }, [
     tripSubStatus,
@@ -2217,8 +1827,8 @@ export default function RiderView({
     routeCoordinates,
     routeIndex,
     fareData,
-    receiptFare,
-    triggerTripCompletedUI
+    localDemo,
+    completeCurrentTrip
   ]);
 
   // Complete and reset flow: Return cleanly to Welcome screen
@@ -2226,20 +1836,17 @@ export default function RiderView({
     if (arrivalIntervalRef.current) clearInterval(arrivalIntervalRef.current);
     if (tripIntervalRef.current) clearInterval(tripIntervalRef.current);
 
-    const tripIdToClear = currentRide?.id || completedTripIdRef.current;
-    if (tripIdToClear) {
-      deleteRemoteActiveTrip(tripIdToClear).catch(() => {});
-    }
-
-    saveActiveTrip(null, currentRide?.riderId || activeRider?.id, false);
+    const tripIdToClear = currentRideRef.current?.id;
+    if (!localDemo) saveActiveTrip(null, tripIdToClear);
+    currentRideRef.current = null;
     hasTriggeredRideStartedRef.current = false;
     hasCompletedTriggeredRef.current = false;
     completedTripIdRef.current = null;
-    seenRemoteTripIdRef.current = null;
     lastAcceptedChimeIdRef.current = null;
     lastArrivedChimeIdRef.current = null;
 
     setHasPaid(false);
+    setRidePin('');
     setShowCompletedModal(false);
     setShowRideStartedModal(false);
     setCurrentRide(null);
@@ -2257,30 +1864,30 @@ export default function RiderView({
     setFareData(null);
     setFareError(null);
     
-    onRideReset?.();
+    onRideReset?.(tripIdToClear);
   };
 
-  const handleCallDriver = () => {
+  const handleCallDriver = async () => {
     if (!currentRide?.id) return;
     const targetDriverId = currentRide.driverId || currentRide.driver?.id || activeDisplayDriver?.id;
-    initiateVoiceCall({
+    const call = await initiateVoiceCall({
       rideId: currentRide.id,
+      localOnly: localDemo,
       callerRole: 'rider',
-      callerId: activeRider?.id || currentRiderProfile?.id || 'rider_user',
+      callerId: currentRide.riderId || activeRider?.id,
       callerName: activeRider?.name || currentRiderProfile?.name || 'Rider',
       callerPhone: activeRider?.phone || currentRiderProfile?.phone || '',
       callerVehicle: '',
       targetRole: 'driver',
       targetId: targetDriverId
     });
+    if (!call || currentRideRef.current?.id !== call.rideId) return;
     setShowCallToast(true);
     setTimeout(() => setShowCallToast(false), 3000);
   };
 
   // Open in-trip driver chat
-  const handleOpenChat = () => {
-    setChatOpen(true);
-  };
+  const handleOpenChat = () => setOpenChatId(chatRideId);
 
   const handleShareTrip = () => {
     setShowShareToast(true);
@@ -2410,6 +2017,7 @@ export default function RiderView({
       clearInterval(tripIntervalRef.current);
     }
 
+    const tripId = currentRide?.id;
     tripIntervalRef.current = setInterval(() => {
       if (isFastForwardingRef.current) return;
 
@@ -2442,7 +2050,7 @@ export default function RiderView({
           // Continuously sync to activeTrip locally so leaving the page preserves progress without flooding remote API
           const targetRiderId = activeRiderRef.current?.id || currentRideRef.current?.riderId;
           const currentSnap = targetRiderId ? getActiveTrip(targetRiderId) : null;
-          if (currentSnap && currentSnap.status === 'in_progress') {
+          if (!localDemo && currentSnap?.id === tripId && currentSnap.status === 'in_progress') {
             saveActiveTrip(
               {
                 ...currentSnap,
@@ -2455,9 +2063,7 @@ export default function RiderView({
                 carPosition: { lat: curL, lng: curG },
                 carBearing: isNaN(bearing) ? 0 : bearing,
                 lastUpdated: Date.now()
-              },
-              currentSnap.riderId || targetRiderId,
-              false
+              }
             );
           }
 
@@ -2477,10 +2083,7 @@ export default function RiderView({
           setLiveSpeedKmh(0);
 
           setTimeout(() => {
-            triggerTripCompletedUI(
-              { id: currentRideRef.current?.id, fare: receiptFare },
-              { notifyRemote: true, creditBackendDriver: true }
-            );
+            completeCurrentTrip(tripId);
           }, 0);
 
           return nextIdx;
@@ -2501,8 +2104,9 @@ export default function RiderView({
     pickup,
     dropoff,
     fareData,
-    receiptFare,
-    triggerTripCompletedUI
+    currentRide?.id,
+    localDemo,
+    completeCurrentTrip
   ]);
 
   return (
@@ -3595,12 +3199,13 @@ export default function RiderView({
 
                   <button
                     type="button"
-                    onClick={() => setChatOpen(true)}
-                    aria-label="Message Driver"
+                    onClick={handleOpenChat}
+                    aria-label={unread ? 'Message Driver (' + unread + ' unread)' : 'Message Driver'}
                     className="flex items-center justify-center space-x-2 min-h-[44px] py-2.5 px-3 rounded-xl bg-neutral-800 hover:bg-neutral-700 active:scale-[0.98] border border-neutral-700/60 text-white text-xs sm:text-sm font-bold transition cursor-pointer"
                   >
                     <MessageSquare className="w-4 h-4 text-blue-400 shrink-0" />
                     <span>Message<span className="hidden sm:inline"> Driver</span></span>
+                    <UnreadMessageBadge count={unread} />
                   </button>
                 </div>
               </div>
@@ -3693,12 +3298,13 @@ export default function RiderView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setChatOpen(true)}
-                  aria-label="Message Driver"
+                  onClick={handleOpenChat}
+                  aria-label={unread ? 'Message Driver (' + unread + ' unread)' : 'Message Driver'}
                   className="flex items-center justify-center space-x-2 min-h-[44px] py-2.5 px-3 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-white text-xs sm:text-sm font-bold transition cursor-pointer"
                 >
                   <MessageSquare className="w-4 h-4 text-blue-400 shrink-0" />
                   <span>Message<span className="hidden sm:inline"> Driver</span></span>
+                  <UnreadMessageBadge count={unread} />
                 </button>
               </div>
 
@@ -3868,12 +3474,13 @@ export default function RiderView({
 
                   <button
                     type="button"
-                    onClick={() => setChatOpen(true)}
-                    aria-label="Message Driver"
+                    onClick={handleOpenChat}
+                    aria-label={unread ? 'Message Driver (' + unread + ' unread)' : 'Message Driver'}
                     className="flex items-center justify-center space-x-2 min-h-[44px] py-2.5 px-3 rounded-xl bg-neutral-800 hover:bg-neutral-700 active:scale-[0.98] border border-neutral-700/60 text-white text-xs sm:text-sm font-bold transition cursor-pointer"
                   >
                     <MessageSquare className="w-4 h-4 text-blue-400 shrink-0" />
                     <span>Message<span className="hidden sm:inline"> Driver</span></span>
+                    <UnreadMessageBadge count={unread} />
                   </button>
                 </div>
               </div>
@@ -3882,6 +3489,7 @@ export default function RiderView({
                 <button
                   type="button"
                   onClick={handleFastForwardTrip}
+                  disabled={completingTripId === currentRide?.id}
                   className="w-full min-h-[44px] py-3 px-4 rounded-xl bg-white hover:bg-neutral-200 active:scale-[0.99] text-black font-extrabold text-xs sm:text-sm flex items-center justify-center space-x-2 shadow-lg transition cursor-pointer"
                 >
                   <FastForward className="w-4 h-4 text-black shrink-0" />
@@ -3891,15 +3499,14 @@ export default function RiderView({
                 <button
                   type="button"
                   onClick={() => {
-                    triggerTripCompletedUI(
-                      { id: currentRideRef.current?.id, fare: receiptFare },
-                      { notifyRemote: true, creditBackendDriver: true }
-                    );
+                    completeCurrentTrip(currentRide?.id);
                   }}
+                  disabled={completingTripId === currentRide?.id}
                   className="w-full min-h-[40px] py-2.5 px-4 rounded-xl border border-neutral-800 hover:bg-neutral-900 text-neutral-400 font-semibold text-xs transition cursor-pointer"
                 >
                   End Ride Early
                 </button>
+                {completionError && <p role="alert" className="text-xs text-red-400">{completionError}</p>}
               </div>
             </div>
           )}
@@ -4205,7 +3812,14 @@ export default function RiderView({
                 {!hasPaid ? (
                   <button
                     type="button"
-                    onClick={() => setHasPaid(true)}
+                    onClick={async () => {
+                      const trip = currentRideRef.current;
+                      if (!trip) return;
+                      const paid = localDemo || (await settleRemoteTrip(trip.id, 'rider', trip.riderId, {
+                        method: paymentMethod, tip: selectedTip
+                      }))?.trip?.riderSettledAt;
+                      if (paid && currentRideRef.current?.id === trip.id) setHasPaid(true);
+                    }}
                     className="w-full min-h-[46px] py-3.5 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black font-extrabold text-sm shadow-xl transition flex items-center justify-center space-x-2 active:scale-[0.98] cursor-pointer"
                   >
                     <CreditCard className="w-4 h-4 text-black" />
@@ -4642,24 +4256,21 @@ export default function RiderView({
       )}
 
       {/* Real-Time VoIP Audio Call Modal */}
-      {callState && callState.status !== 'ended' && (
-        <ActiveCallModal
-          callState={callState}
-          currentRole="rider"
-          onClose={() => setCallState(null)}
-        />
-      )}
+      {callState && <ActiveCallModal callState={callState} currentRole="rider" />}
+
+      <TripMessageNotification message={notice} senderName={notice?.senderName || 'your driver'} onOpen={handleOpenChat} />
 
       {/* Real-Time In-Trip Driver Chat Modal */}
       {chatOpen && (
         <ActiveChatModal
-          rideId={currentRide?.id || 'live_ride'}
+          key={chatRideId}
+          rideId={chatRideId}
           currentRole="rider"
-          currentUserId={activeRider?.id || 'rider_raghav'}
+          currentUserId={chatUserId}
           currentUserName={activeRider?.name || 'Raghav Karnatak'}
-          targetId={activeDisplayDriver?.id || 'driver_103'}
+          targetId={currentRide.driverId}
           targetName={activeDisplayDriver?.name || 'Driver Partner'}
-          onClose={() => setChatOpen(false)}
+          onClose={() => setOpenChatId(null)}
         />
       )}
     </div>

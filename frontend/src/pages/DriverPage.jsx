@@ -28,59 +28,42 @@ import {
   getDriverPartnerAuth,
   setActiveFleetDriver,
   logoutDriverPartner,
-  getActiveTrip,
-  getAllActiveTrips,
   saveActiveTrip,
-  addRideToHistory,
-  getDriverCompletedEarnings,
-  creditDriverEarnings
+  isLocallyClosedTrip,
+  addRideToHistory
 } from '../services/auth';
 import {
   getAuthToken,
   createRideWebSocket,
   fetchDbFleetDrivers,
   updateDbDriver,
-  creditDriverTripEarnings,
   fetchRemoteActiveTrips,
+  fetchRemoteTrip,
   updateRemoteActiveTrip,
-  syncRemoteActiveTrip
+  completeFleetTrip,
+  settleRemoteTrip,
+  invalidateTripSnapshot
 } from '../services/api';
+import { mergeTripSnapshot } from '../services/tripState';
 import { playOfferAlertChime } from '../services/sound';
 import ActiveCallModal from '../components/ActiveCallModal';
+import { useTripCall } from '../services/useTripCall';
 import ActiveChatModal from '../components/ActiveChatModal';
+import { TripMessageNotification, UnreadMessageBadge } from '../components/TripMessageNotification';
+import { useTripMessageNotification } from '../services/useTripMessages';
 import {
   registerCommsWebSocket,
   initiateVoiceCall,
-  getActiveCallState,
-  isCallForEntity
+  refreshTripCall,
+  reconcileTripCall,
+  receiveChatMessage
 } from '../services/tripComms';
 
 export default function DriverPage() {
   const navigate = useNavigate();
   const [partnerAuth, setPartnerAuth] = useState(getDriverPartnerAuth());
 
-  // Real-time voice call & chat state
-  const [callState, setCallState] = useState(() => getActiveCallState());
-  const [chatOpen, setChatOpen] = useState(false);
-
-  useEffect(() => {
-    const handleCallState = (e) => {
-      const call = e.detail;
-      if (!call || call.status === 'ended') {
-        setCallState(null);
-        return;
-      }
-      const myDriverId = selectedDriverIdRef.current;
-      const myRideId = activeTripRef.current?.id;
-      if (isCallForEntity(call, { myId: myDriverId, myRole: 'driver', currentRideId: myRideId })) {
-        setCallState(call);
-      } else {
-        setCallState(null);
-      }
-    };
-    window.addEventListener('uber_call_state_changed', handleCallState);
-    return () => window.removeEventListener('uber_call_state_changed', handleCallState);
-  }, []);
+  const [openChatId, setOpenChatId] = useState(null);
 
   // Strict RBAC: redirect to Driver Login if not authenticated
   useEffect(() => {
@@ -95,28 +78,25 @@ export default function DriverPage() {
     return () => window.removeEventListener('uber_driver_changed', handleAuth);
   }, []);
 
-  // Helper to merge database driver stats with completed ride earnings from storage
-  const applyEarningsOverrides = (list) => {
-    return list.map((d) => {
-      const { addedEarnings, addedTrips } = getDriverCompletedEarnings(d.id);
-      if (!addedEarnings && !addedTrips) return d;
-      const baseEarn = parseFloat(String(d.todayEarnings || '0').replace(/[^0-9.]/g, '')) || 0;
-      const baseTrips = parseInt(d.todayTrips || 0, 10) || 0;
-      const baseLifetime = parseInt(d.trips || 0, 10) || 0;
-      return {
-        ...d,
-        todayEarnings: (baseEarn + addedEarnings).toFixed(2),
-        todayTrips: baseTrips + addedTrips,
-        trips: baseLifetime + addedTrips
-      };
-    });
-  };
-
-  const [fleetList, setFleetList] = useState(() => applyEarningsOverrides(FLEET_DRIVERS));
+  const [fleetList, setFleetList] = useState(FLEET_DRIVERS);
 
   // Individual Online Status map: { [driverId]: boolean }
   const [driverOnlineMap, setDriverOnlineMap] = useState(() => {
     const map = {};
+    // Read persisted online/offline state from localStorage first
+    try {
+      const saved = localStorage.getItem('uber_driver_online_map');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object') {
+          FLEET_DRIVERS.forEach((d) => {
+            map[d.id] = parsed[d.id] !== undefined ? parsed[d.id] : (d.status !== 'offline');
+          });
+          return map;
+        }
+      }
+    } catch (_) {}
+    // Fallback: use fleet driver defaults
     FLEET_DRIVERS.forEach((d) => {
       map[d.id] = d.status !== 'offline';
     });
@@ -125,46 +105,31 @@ export default function DriverPage() {
 
   useEffect(() => {
     let active = true;
-    fetchDbFleetDrivers().then((drivers) => {
-      if (active && Array.isArray(drivers) && drivers.length > 0) {
-        setFleetList(applyEarningsOverrides(drivers));
-        const map = {};
-        drivers.forEach((d) => {
-          map[d.id] = d.status !== 'offline';
-        });
-        setDriverOnlineMap((prev) => ({ ...map, ...prev }));
-      }
-    });
+    let sequence = 0;
+    const refreshFleet = async () => {
+      const request = ++sequence;
+      const drivers = await fetchDbFleetDrivers();
+      if (!active || request !== sequence || !drivers?.length) return;
+      setFleetList(drivers);
+      setDriverOnlineMap(Object.fromEntries(drivers.map((driver) => [driver.id, driver.status !== 'offline'])));
+    };
+    refreshFleet();
+    const interval = setInterval(refreshFleet, 5000);
+    window.addEventListener('uber_refresh_trips', refreshFleet);
+    window.addEventListener('uber_driver_stats_changed', refreshFleet);
     return () => {
       active = false;
+      clearInterval(interval);
+      window.removeEventListener('uber_refresh_trips', refreshFleet);
+      window.removeEventListener('uber_driver_stats_changed', refreshFleet);
     };
   }, []);
 
-  // Listen for real-time driver trip earnings credits
   useEffect(() => {
-    const handleEarningsUpdate = (e) => {
-      const { driverId, fare } = e.detail || {};
-      if (!driverId) return;
-      setFleetList((prev) =>
-        prev.map((d) => {
-          if (d.id === driverId) {
-            const currentEarn = parseFloat(String(d.todayEarnings || '0').replace(/[^0-9.]/g, '')) || 0;
-            const currentTrips = parseInt(d.todayTrips || 0, 10) || 0;
-            const currentLifetime = parseInt(d.trips || 0, 10) || 0;
-            return {
-              ...d,
-              todayEarnings: (currentEarn + fare).toFixed(2),
-              todayTrips: currentTrips + 1,
-              trips: currentLifetime + 1
-            };
-          }
-          return d;
-        })
-      );
-    };
-    window.addEventListener('uber_driver_earnings_updated', handleEarningsUpdate);
-    return () => window.removeEventListener('uber_driver_earnings_updated', handleEarningsUpdate);
-  }, []);
+    try {
+      localStorage.setItem('uber_driver_online_map', JSON.stringify(driverOnlineMap));
+    } catch (_) {}
+  }, [driverOnlineMap]);
 
   const [selectedDriverId, setSelectedDriverId] = useState(
     partnerAuth.activeDriverId || FLEET_DRIVERS[0].id
@@ -187,65 +152,77 @@ export default function DriverPage() {
 
   const isCurrentDriverOnline = driverOnlineMap[selectedDriverId] !== false;
 
-  const handleToggleCurrentDriverOnline = () => {
-    const nextStatus = !isCurrentDriverOnline;
-    setDriverOnlineMap((prev) => ({
-      ...prev,
-      [selectedDriverId]: nextStatus
-    }));
-
-    // Update in database (PostgreSQL / Supabase)
-    updateDbDriver(selectedDriverId, { status: nextStatus ? 'available' : 'offline' });
-
-    // Update local state list
-    setFleetList((prev) =>
-      prev.map((d) =>
-        d.id === selectedDriverId
-          ? { ...d, status: nextStatus ? 'available' : 'offline' }
-          : d
-      )
-    );
+  const handleToggleCurrentDriverOnline = async () => {
+    const id = selectedDriverId;
+    const driver = await updateDbDriver(id, { status: isCurrentDriverOnline ? 'offline' : 'available' });
+    if (!driver) return;
+    const online = driver.status !== 'offline';
+    setDriverOnlineMap((previous) => ({ ...previous, [id]: online }));
+    if (selectedDriverIdRef.current === id) {
+      localStorage.setItem('uber_driver_is_online', String(online));
+    }
+    setFleetList((previous) => previous.map((entry) => entry.id === id ? { ...entry, ...driver } : entry));
+    invalidateTripSnapshot();
   };
+
   const [incomingOffer, setIncomingOffer] = useState(null);
   const [activeTrip, setActiveTrip] = useState(null);
+  const callState = useTripCall(activeTrip?.id, selectedDriverId, 'driver');
+  const chatRideId = activeTrip && activeTrip.driverId === selectedDriverId ? activeTrip.id : null;
+  const chatOpen = Boolean(chatRideId && chatRideId === openChatId);
+  const openChat = () => setOpenChatId(chatRideId);
+  const { unread, notice } = useTripMessageNotification({
+    rideId: chatRideId, userId: selectedDriverId, peerId: activeTrip?.riderId, role: 'driver', chatOpen
+  });
+  const [remoteTrips, setRemoteTrips] = useState([]);
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState('');
-  const [tripStep, setTripStep] = useState('idle'); // 'idle' | 'arriving' | 'otp' | 'on_trip' | 'completed'
+  const [completionError, setCompletionError] = useState('');
+  const [completingTrip, setCompletingTrip] = useState(false);
   const [showDriverCollectModal, setShowDriverCollectModal] = useState(false);
   const [driverCollected, setDriverCollected] = useState(false);
   const [riderRating, setRiderRating] = useState(5);
   const [completedTripData, setCompletedTripData] = useState(null);
+  const tripStep = { accepted: 'arriving', arrived: 'otp', in_progress: 'on_trip' }[activeTrip?.status] || 'idle';
   const wsRef = useRef(null);
-  const lastTripIdRef = useRef(null);
   const selectedDriverIdRef = useRef(selectedDriverId);
   const activeTripRef = useRef(activeTrip);
-  const driverOnlineMapRef = useRef(driverOnlineMap);
-  const partnerAuthRef = useRef(partnerAuth);
-  const showDriverCollectModalRef = useRef(showDriverCollectModal);
-  const lastLocalMutationTsRef = useRef(0);
+  const mutationRef = useRef(false);
+  const declinedOffersRef = useRef(new Map());
   const alertedOfferIdsRef = useRef(new Set());
-
+  const shownCompletionsRef = useRef(new Set());
   selectedDriverIdRef.current = selectedDriverId;
-  activeTripRef.current = activeTrip;
-  driverOnlineMapRef.current = driverOnlineMap;
-  partnerAuthRef.current = partnerAuth;
-  showDriverCollectModalRef.current = showDriverCollectModal;
 
-  // Always reset PIN input when trip changes or when arriving at OTP verification step
-  useEffect(() => {
-    if (activeTrip?.id !== lastTripIdRef.current) {
-      lastTripIdRef.current = activeTrip?.id || null;
-      setPinInput('');
-      setPinError('');
+  const showTrip = (trip) => {
+    const next = trip && !isLocallyClosedTrip(trip.id) ? mergeTripSnapshot(activeTripRef.current, trip) : null;
+    activeTripRef.current = next;
+    setActiveTrip(next);
+    if (next) {
+      saveActiveTrip(next);
+      setIncomingOffer(null);
     }
-  }, [activeTrip?.id]);
+  };
+
+  const showCompletedTrip = (trip) => {
+    reconcileTripCall(trip);
+    saveActiveTrip(trip);
+    addRideToHistory(trip);
+    window.dispatchEvent(new Event('uber_driver_stats_changed'));
+    if (activeTripRef.current?.id === trip.id) showTrip(null);
+    if (shownCompletionsRef.current.has(trip.id) || trip.driverSettledAt) return;
+    shownCompletionsRef.current.add(trip.id);
+    setCompletedTripData(trip);
+    setShowDriverCollectModal(true);
+    setDriverCollected(false);
+    setRiderRating(5);
+    playOfferAlertChime();
+  };
 
   useEffect(() => {
-    if (tripStep === 'otp' || tripStep === 'idle' || tripStep === 'completed') {
-      setPinInput('');
-      setPinError('');
-    }
-  }, [tripStep]);
+    setPinInput('');
+    setPinError('');
+    setCompletionError('');
+  }, [activeTrip?.id, tripStep]);
 
   // Initialize Driver WebSocket connection
   useEffect(() => {
@@ -260,15 +237,15 @@ export default function DriverPage() {
         }
 
         const ws = createRideWebSocket(res.token, (msg) => {
-          console.log('[DriverPage WS]', msg);
-          if (msg.type === 'INCOMING_CALL') {
-            window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: { ...msg, status: 'ringing' } }));
-          } else if (msg.type === 'CALL_CONNECTED') {
-            window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: { ...msg, status: 'connected' } }));
-          } else if (msg.type === 'CALL_ENDED') {
-            window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: { status: 'ended' } }));
-          } else if (msg.type === 'CHAT_MESSAGE') {
-            window.dispatchEvent(new CustomEvent('uber_chat_message', { detail: msg }));
+          if (!active) return;
+          const rideId = msg.data?.rideId;
+          if (rideId && rideId === activeTripRef.current?.id &&
+              ['RIDE_ARRIVED', 'TRIP_STARTED', 'RIDE_COMPLETED', 'RIDE_CANCELLED'].includes(msg.type)) {
+            invalidateTripSnapshot();
+          }
+          refreshTripCall(msg, activeTripRef.current?.id);
+          if (msg.type === 'CHAT_MESSAGE') {
+            receiveChatMessage(msg);
           }
         });
         wsRef.current = ws;
@@ -288,618 +265,170 @@ export default function DriverPage() {
     };
   }, [selectedDriverId]);
 
-  // Poll remote active trips from database across devices every 1000ms (Mobile Phone <-> Laptop)
   useEffect(() => {
-    let isMounted = true;
-    const STATUS_RANK = {
-      searching: 1,
-      requested: 1,
-      accepted: 2,
-      arrived: 3,
-      in_progress: 4,
-      completed: 5,
-      cancelled: 5,
-      'no-driver-found': 5
+    let active = true;
+    let sequence = 0;
+
+    const refresh = async () => {
+      const request = ++sequence;
+      const isCurrent = () => active && request === sequence &&
+        selectedDriverIdRef.current === selectedDriverId && !mutationRef.current;
+      const snapshot = await fetchRemoteActiveTrips();
+      if (!snapshot || !isCurrent()) return;
+      const trips = snapshot.filter((trip) => !isLocallyClosedTrip(trip.id));
+      setRemoteTrips(trips);
+      const current = activeTripRef.current;
+      const previous = current?.driverId === selectedDriverId ? current : null;
+      const mine = trips.find((trip) => trip.driverId === selectedDriverId &&
+        ['accepted', 'arrived', 'in_progress'].includes(trip.status));
+
+      if (previous && previous.id !== mine?.id) {
+        const ended = await fetchRemoteTrip(previous.id);
+        if (!isCurrent() || activeTripRef.current?.id !== previous.id) return;
+        if (ended?.status === 'completed') showCompletedTrip(ended);
+        else if (ended?.status === 'cancelled') {
+          reconcileTripCall(ended);
+          saveActiveTrip(ended);
+        }
+        else if (!mine && ended !== null) return;
+      }
+      showTrip(mine || null);
+
+      if (mine) reconcileTripCall(mine);
     };
 
-    const syncRemoteTrips = async () => {
-      const fetchStartTs = Date.now();
-      try {
-        const remoteTrips = await fetchRemoteActiveTrips();
-        if (!isMounted || !Array.isArray(remoteTrips) || fetchRemoteActiveTrips.lastOk === false) return;
-        if (lastLocalMutationTsRef.current > fetchStartTs) return;
-
-        const raw = localStorage.getItem('uber_active_trips_map');
-        const map = raw ? JSON.parse(raw) : {};
-        let changed = false;
-
-        const activeRemoteTrips = remoteTrips.filter(
-          (rt) => rt?.id && !['completed', 'cancelled', 'no-driver-found'].includes(rt.status)
-        );
-        const remoteIds = new Set(activeRemoteTrips.map((rt) => rt.id));
-
-        remoteTrips.forEach((rt) => {
-          if (!rt?.id) return;
-          if (['completed', 'cancelled', 'no-driver-found'].includes(rt.status)) {
-            if (rt.status === 'completed') {
-              const currentActive = activeTripRef.current;
-              if (
-                currentActive &&
-                (currentActive.id === rt.id || currentActive.driverId === rt.driverId) &&
-                currentActive.status !== 'completed' &&
-                !showDriverCollectModalRef.current
-              ) {
-                const completedTrip = {
-                  ...currentActive,
-                  ...rt,
-                  status: 'completed',
-                  completedAt: rt.completedAt || Date.now()
-                };
-                lastLocalMutationTsRef.current = Date.now();
-                setActiveTrip(null);
-                activeTripRef.current = null;
-                setCompletedTripData(completedTrip);
-                setTripStep('idle');
-                setShowDriverCollectModal(true);
-                setDriverCollected(false);
-                setRiderRating(5);
-                playOfferAlertChime();
-                addRideToHistory(completedTrip);
-                creditDriverTripEarnings(selectedDriverIdRef.current, completedTrip.fare);
-              }
-            }
-            if (map[rt.id]) {
-              delete map[rt.id];
-              changed = true;
-            }
-            return;
-          }
-
-          const existing = map[rt.id];
-          if (
-            existing &&
-            (STATUS_RANK[existing.status] || 0) > (STATUS_RANK[rt.status] || 0) &&
-            Date.now() - (existing.localSavedAt || existing.acceptedAt || 0) < 15000
-          ) {
-            return;
-          }
-
-          const resolvedDriver = rt.driverId
-            ? {
-                ...(getDriverById(rt.driverId) || {}),
-                ...(existing?.driver || {}),
-                id: rt.driverId,
-                name: rt.driverName || existing?.driver?.name || getDriverById(rt.driverId)?.name,
-                vehicle: rt.vehicle || existing?.driver?.vehicle || getDriverById(rt.driverId)?.vehicle,
-                plate: rt.plate || existing?.driver?.plate || getDriverById(rt.driverId)?.plate,
-                phone: rt.phone || existing?.driver?.phone || getDriverById(rt.driverId)?.phone,
-                rating: rt.rating || existing?.driver?.rating || getDriverById(rt.driverId)?.rating
-              }
-            : null;
-
-          const merged = {
-            ...(existing || {}),
-            ...rt,
-            declinedDriverIds: existing?.declinedDriverIds || rt.declinedDriverIds || [],
-            ...(resolvedDriver
-              ? {
-                  driver: resolvedDriver,
-                  driverId: resolvedDriver.id,
-                  driverName: resolvedDriver.name,
-                  vehicle: resolvedDriver.vehicle,
-                  plate: resolvedDriver.plate,
-                  phone: resolvedDriver.phone,
-                  rating: resolvedDriver.rating
-                }
-              : {})
-          };
-
-          const hasChanged =
-            !existing ||
-            existing.status !== merged.status ||
-            existing.driverId !== merged.driverId ||
-            existing.driverName !== merged.driverName ||
-            Number(existing.fare) !== Number(merged.fare) ||
-            existing.otp !== merged.otp ||
-            existing.pin !== merged.pin;
-
-          if (hasChanged) {
-            map[rt.id] = merged;
-            changed = true;
-          }
-        });
-
-        Object.keys(map).forEach((id) => {
-          if (!remoteIds.has(id)) {
-            const ageMs = Date.now() - (map[id]?.localSavedAt || 0);
-            if (ageMs > 8000) {
-              delete map[id];
-              changed = true;
-            }
-          }
-        });
-
-        if (changed) {
-          localStorage.setItem('uber_active_trips_map', JSON.stringify(map));
-          window.dispatchEvent(new CustomEvent('uber_trip_updated'));
-        }
-
-        // Check if an active trip on driver side was completed remotely by the rider
-        const currentActive = activeTripRef.current;
-        if (
-          currentActive &&
-          ['accepted', 'arrived', 'in_progress'].includes(currentActive.status) &&
-          !showDriverCollectModalRef.current &&
-          !remoteIds.has(currentActive.id) &&
-          Date.now() - (currentActive.localSavedAt || currentActive.acceptedAt || 0) > 3000
-        ) {
-          const completedTrip = {
-            ...currentActive,
-            status: 'completed',
-            completedAt: Date.now()
-          };
-          lastLocalMutationTsRef.current = Date.now();
-          setActiveTrip(null);
-          activeTripRef.current = null;
-          setCompletedTripData(completedTrip);
-          setTripStep('idle');
-          setShowDriverCollectModal(true);
-          setDriverCollected(false);
-          setRiderRating(5);
-          playOfferAlertChime();
-          addRideToHistory(completedTrip);
-          creditDriverTripEarnings(selectedDriverIdRef.current, completedTrip.fare);
-        }
-
-        // Immediately surface any unassigned searching/requested offer and play alert chime
-        const isDriverFree = !activeTripRef.current || ['completed', 'cancelled', 'no-driver-found'].includes(activeTripRef.current.status);
-        if (isDriverFree && !showDriverCollectModalRef.current) {
-          const unassigned = activeRemoteTrips.find(
-            (t) => (t.status === 'searching' || t.status === 'requested') && !t.driverId
-          );
-          if (unassigned) {
-            const enrichedOffer = map[unassigned.id] || unassigned;
-            let curDriverId = selectedDriverIdRef.current;
-            const compatibleDrivers = getDriversForTier(enrichedOffer.tier);
-            const isDriverEligible = compatibleDrivers.some((d) => d.id === curDriverId);
-            const isDeclined =
-              Array.isArray(enrichedOffer.declinedDriverIds) &&
-              enrichedOffer.declinedDriverIds.includes(curDriverId);
-
-            if (!isDeclined) {
-              if (!isDriverEligible && !partnerAuthRef.current?.isSingleDriver && compatibleDrivers.length > 0) {
-                curDriverId = compatibleDrivers[0].id;
-                setSelectedDriverId(curDriverId);
-                setActiveFleetDriver(curDriverId);
-              }
-              if (compatibleDrivers.length === 0 || compatibleDrivers.some((d) => d.id === curDriverId) || !partnerAuthRef.current?.isSingleDriver) {
-                setIncomingOffer(enrichedOffer);
-                if (
-                  !alertedOfferIdsRef.current.has(enrichedOffer.id) &&
-                  driverOnlineMapRef.current[curDriverId] !== false
-                ) {
-                  alertedOfferIdsRef.current.add(enrichedOffer.id);
-                  playOfferAlertChime();
-                }
-              }
-            }
-          }
-        }
-
-        // Cross-Device Voice Call Synchronization for Driver
-        const myDriverId = selectedDriverIdRef.current;
-        const activeDriverTrip = activeTripRef.current || (myDriverId ? activeRemoteTrips.find((t) => t.driverId === myDriverId) : null);
-        if (activeDriverTrip?.callState) {
-          if (isCallForEntity(activeDriverTrip.callState, { myId: myDriverId, myRole: 'driver', currentRideId: activeDriverTrip.id })) {
-            const rawCall = localStorage.getItem('uber_active_call_state');
-            const localCall = rawCall ? JSON.parse(rawCall) : null;
-            if (!localCall || localCall.status !== activeDriverTrip.callState.status || localCall.startedAt !== activeDriverTrip.callState.startedAt) {
-              localStorage.setItem('uber_active_call_state', JSON.stringify(activeDriverTrip.callState));
-              window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: activeDriverTrip.callState }));
-            }
-          }
-        } else {
-          const rawCall = localStorage.getItem('uber_active_call_state');
-          const localCall = rawCall ? JSON.parse(rawCall) : null;
-          if (localCall && (localCall.status === 'ringing' || localCall.status === 'connected') && (!activeDriverTrip || localCall.rideId === activeDriverTrip.id)) {
-            localStorage.removeItem('uber_active_call_state');
-            window.dispatchEvent(new CustomEvent('uber_call_state_changed', { detail: { status: 'ended' } }));
-          }
-        }
-      } catch (_) {}
-    };
-
-    syncRemoteTrips();
-    const interval = setInterval(syncRemoteTrips, 1000);
+    refresh();
+    const interval = setInterval(refresh, 1000);
+    window.addEventListener('uber_refresh_trips', refresh);
     return () => {
-      isMounted = false;
+      active = false;
       clearInterval(interval);
+      window.removeEventListener('uber_refresh_trips', refresh);
     };
-  }, []);
-
-  // Sync active trip from storage/events with fleet driver dispatch
-  useEffect(() => {
-    const checkTrip = () => {
-      if (showDriverCollectModalRef.current) return;
-
-      // 1. Check if this specific driver is assigned to a trip
-      const myTrip = getActiveTrip(selectedDriverId);
-
-      if (myTrip && ['accepted', 'arrived', 'in_progress'].includes(myTrip.status)) {
-        setActiveTrip(myTrip);
-        setIncomingOffer(null);
-        if (myTrip.status === 'accepted') setTripStep('arriving');
-        else if (myTrip.status === 'arrived') setTripStep('otp');
-        else if (myTrip.status === 'in_progress') setTripStep('on_trip');
-        return;
-      }
-
-      setActiveTrip(null);
-
-      // 2. Check if there is an unassigned incoming broadcast offer
-      const all = getAllActiveTrips();
-      const searching = all.find(
-        (t) => (t.status === 'searching' || t.status === 'requested') && !t.driverId
-      );
-
-      if (searching) {
-        const compatibleDrivers = getDriversForTier(searching.tier);
-        const isDriverEligible = compatibleDrivers.some((d) => d.id === selectedDriverId);
-        const isDeclined =
-          Array.isArray(searching.declinedDriverIds) &&
-          searching.declinedDriverIds.includes(selectedDriverId);
-
-        if (!isDeclined) {
-          let targetDriverId = selectedDriverId;
-          if (!isDriverEligible && !partnerAuthRef.current?.isSingleDriver && compatibleDrivers.length > 0) {
-            targetDriverId = compatibleDrivers[0].id;
-            setSelectedDriverId(targetDriverId);
-            setActiveFleetDriver(targetDriverId);
-          }
-          if (compatibleDrivers.some((d) => d.id === targetDriverId)) {
-            setIncomingOffer(searching);
-            if (
-              !alertedOfferIdsRef.current.has(searching.id) &&
-              driverOnlineMapRef.current[targetDriverId] !== false
-            ) {
-              alertedOfferIdsRef.current.add(searching.id);
-              playOfferAlertChime();
-            }
-          } else {
-            setIncomingOffer(null);
-          }
-        } else {
-          setIncomingOffer(null);
-        }
-      } else {
-        setIncomingOffer(null);
-      }
-      setTripStep('idle');
-    };
-
-    checkTrip();
-    window.addEventListener('uber_trip_updated', checkTrip);
-    return () => window.removeEventListener('uber_trip_updated', checkTrip);
   }, [selectedDriverId]);
 
-  const handleDriverChange = (driverId) => {
-    setSelectedDriverId(driverId);
-    setActiveFleetDriver(driverId);
-    setPinInput('');
-    setPinError('');
-
-    // Check if newly selected driver has an active assigned trip or incoming offer
-    const myTrip = getActiveTrip(driverId);
-    if (myTrip && ['accepted', 'arrived', 'in_progress'].includes(myTrip.status)) {
-      setActiveTrip(myTrip);
+  useEffect(() => {
+    if (activeTrip || showDriverCollectModal) {
       setIncomingOffer(null);
       return;
     }
-
-    setActiveTrip(null);
-    const all = getAllActiveTrips();
-    const searching = all.find(
-      (t) => (t.status === 'searching' || t.status === 'requested') && !t.driverId
-    );
-
-    if (searching) {
-      const isDeclined =
-        Array.isArray(searching.declinedDriverIds) &&
-        searching.declinedDriverIds.includes(driverId);
-      setIncomingOffer(!isDeclined ? searching : null);
-    } else {
-      setIncomingOffer(null);
-    }
-  };
-
-  const handleAcceptOffer = async (driverToUse = activeDriver) => {
-    const all = getAllActiveTrips();
-    const latest = all.find(
-      (t) =>
-        (t.status === 'searching' || t.status === 'requested') &&
-        (!t.driverId || t.id === incomingOffer?.id)
-    ) || incomingOffer;
-
-    if (!latest || (latest.status !== 'searching' && latest.status !== 'requested')) {
-      alert('This ride offer has already been accepted or is no longer available.');
-      setIncomingOffer(null);
-      return;
-    }
-
-    const compatible = getDriversForTier(latest.tier);
-    const assignedDriver = compatible.some((d) => d.id === driverToUse?.id)
-      ? driverToUse
-      : (compatible[0] || driverToUse);
-
-    const accepted = {
-      ...latest,
-      status: 'accepted',
-      acceptedAt: Date.now(),
-      driver: assignedDriver,
-      driverId: assignedDriver.id,
-      driverName: assignedDriver.name,
-      vehicle: assignedDriver.vehicle,
-      plate: assignedDriver.plate,
-      rating: assignedDriver.rating,
-      phone: assignedDriver.phone
-    };
-
-    lastLocalMutationTsRef.current = Date.now();
-    setSelectedDriverId(assignedDriver.id);
-    setActiveFleetDriver(assignedDriver.id);
-    setActiveTrip(accepted);
-    setIncomingOffer(null);
-    setPinInput('');
-    setPinError('');
-    setTripStep('arriving');
-    saveActiveTrip(accepted, latest.riderId, false);
-
-    const remoteRes = await updateRemoteActiveTrip(accepted.id, {
-      status: 'accepted',
-      driverId: assignedDriver.id,
-      driverName: assignedDriver.name,
-      vehicle: assignedDriver.vehicle,
-      plate: assignedDriver.plate,
-      phone: assignedDriver.phone,
-      rating: assignedDriver.rating
-    });
-    if (!remoteRes) {
-      await syncRemoteActiveTrip(accepted);
-    }
-
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      try {
-        wsRef.current.send(
-          JSON.stringify({
-            type: 'RIDE_ACCEPTED',
-            rideId: accepted.id,
-            riderId: accepted.riderId,
-            driverId: assignedDriver.id,
-            data: accepted
-          })
-        );
-      } catch (_) {}
-    }
-  };
-
-  const handleDeclineOffer = async (driverIdToDecline = selectedDriverId) => {
-    const all = getAllActiveTrips();
-    const latest = all.find((t) => t.id === incomingOffer?.id) || incomingOffer;
-    if (!latest || (latest.status !== 'searching' && latest.status !== 'requested')) {
-      setIncomingOffer(null);
-      return;
-    }
-
-    lastLocalMutationTsRef.current = Date.now();
-    const currentDeclined = Array.isArray(latest.declinedDriverIds) ? latest.declinedDriverIds : [];
-    const updatedDeclined = Array.from(new Set([...currentDeclined, driverIdToDecline]));
-
-    const allCompatible = getDriversForTier(latest.tier);
-    const remainingCompatible = allCompatible.filter((d) => !updatedDeclined.includes(d.id));
-
-    if (remainingCompatible.length === 0) {
-      // Every eligible driver in the fleet has declined
-      const allDeclinedTrip = {
-        ...latest,
-        declinedDriverIds: updatedDeclined,
-        status: 'no-driver-found'
-      };
-      setIncomingOffer(null);
-      saveActiveTrip(allDeclinedTrip, latest.riderId, false);
-      const remoteRes = await updateRemoteActiveTrip(allDeclinedTrip.id, {
-        status: 'no-driver-found'
-      });
-      if (!remoteRes) {
-        await syncRemoteActiveTrip(allDeclinedTrip);
+    const busyDrivers = new Set(remoteTrips.map((trip) => trip.driverId).filter(Boolean));
+    for (const trip of remoteTrips) {
+      if (!['requested', 'searching'].includes(trip.status) || trip.driverId) continue;
+      const declined = declinedOffersRef.current.get(trip.id) || [];
+      const eligible = getDriversForTier(trip.tier).filter((driver) =>
+        !declined.includes(driver.id) && driverOnlineMap[driver.id] !== false &&
+        !busyDrivers.has(driver.id) && fleetList.find((entry) => entry.id === driver.id)?.status !== 'inRide'
+      );
+      const selected = eligible.find((driver) => driver.id === selectedDriverId);
+      const driver = selected || (!partnerAuth.isSingleDriver && eligible[0]);
+      if (!driver) continue;
+      if (driver.id !== selectedDriverId) {
+        selectedDriverIdRef.current = driver.id;
+        setSelectedDriverId(driver.id);
+        setActiveFleetDriver(driver.id);
       }
-    } else {
-      // Only this driver declined. Keep the request active for the remaining drivers!
-      const updatedTrip = {
-        ...latest,
-        declinedDriverIds: updatedDeclined
-      };
-      saveActiveTrip(updatedTrip, latest.riderId, false);
-      setIncomingOffer(null);
+      setIncomingOffer({ ...trip, declinedDriverIds: declined });
+      if (!alertedOfferIdsRef.current.has(trip.id)) {
+        alertedOfferIdsRef.current.add(trip.id);
+        playOfferAlertChime();
+      }
+      return;
     }
+    setIncomingOffer(null);
+  }, [activeTrip, showDriverCollectModal, remoteTrips, selectedDriverId, partnerAuth.isSingleDriver,
+    driverOnlineMap, fleetList]);
+
+  const handleDriverChange = (id) => {
+    selectedDriverIdRef.current = id;
+    setSelectedDriverId(id);
+    setActiveFleetDriver(id);
+    showTrip(remoteTrips.find((trip) => trip.driverId === id) || null);
+  };
+
+  const transitionTrip = async (trip, status, driverId = trip?.driverId, pin) => {
+    if (!trip || mutationRef.current) return null;
+    mutationRef.current = true;
+    try {
+      return (await updateRemoteActiveTrip(trip.id, { status, driverId, pin }))?.trip || null;
+    } finally {
+      mutationRef.current = false;
+    }
+  };
+
+  const handleAcceptOffer = async (driver = activeDriver) => {
+    const offer = incomingOffer;
+    if (!offer || !getDriversForTier(offer.tier).some((eligible) => eligible.id === driver?.id)) return;
+    const trip = await transitionTrip(offer, 'accepted', driver.id);
+    if (trip?.status !== 'accepted' || trip.driverId !== driver.id) return;
+    setRemoteTrips((trips) => trips.map((entry) => entry.id === trip.id ? trip : entry));
+    handleDriverChange(driver.id);
+    showTrip(trip);
+  };
+
+  const handleDeclineOffer = async (id = selectedDriverId) => {
+    const offer = incomingOffer;
+    if (!offer) return;
+    const declined = Array.from(new Set([...(declinedOffersRef.current.get(offer.id) || []), id]));
+    declinedOffersRef.current.set(offer.id, declined);
+    setIncomingOffer(null);
+    if (getDriversForTier(offer.tier).every((driver) => declined.includes(driver.id))) {
+      const ended = await transitionTrip(offer, 'no-driver-found');
+      if (ended?.status === 'no-driver-found') saveActiveTrip(ended);
+    }
+    invalidateTripSnapshot();
   };
 
   const handleArrivedAtPickup = async () => {
-    lastLocalMutationTsRef.current = Date.now();
-    setPinInput('');
-    setPinError('');
-    setTripStep('otp');
-    if (activeTrip) {
-      const arrivedTrip = { ...activeTrip, status: 'arrived' };
-      setActiveTrip(arrivedTrip);
-      saveActiveTrip(arrivedTrip, arrivedTrip.riderId, false);
-      const remoteRes = await updateRemoteActiveTrip(arrivedTrip.id, {
-        status: 'arrived',
-        driverId: arrivedTrip.driverId,
-        driverName: arrivedTrip.driverName
-      });
-      if (!remoteRes) {
-        await syncRemoteActiveTrip(arrivedTrip);
-      }
-    }
+    const trip = await transitionTrip(activeTripRef.current, 'arrived');
+    if (trip?.status === 'arrived' && activeTripRef.current?.id === trip.id) showTrip(trip);
   };
 
-  const handleVerifyOtp = async (e) => {
-    e.preventDefault();
-    if (!activeTrip) return;
-    const requiredPin = String(activeTrip.pin || activeTrip.otp || '4821').trim();
-    if (pinInput.trim() === requiredPin) {
-      lastLocalMutationTsRef.current = Date.now();
-      const started = {
-        ...activeTrip,
-        status: 'in_progress',
-        startedAt: Date.now(),
-        event: 'TRIP_STARTED'
-      };
-      setActiveTrip(started);
-      saveActiveTrip(started, started.riderId, false);
-      setPinInput('');
-      setPinError('');
-      setTripStep('on_trip');
-
-      // 1. Emit real-time WebSocket event to Rider
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        try {
-          wsRef.current.send(
-            JSON.stringify({
-              type: 'START_RIDE',
-              riderId: activeTrip.riderId || 'rider_raghav',
-              rideId: activeTrip.id,
-              data: started
-            })
-          );
-        } catch (err) {
-          console.warn('[DriverPage] WS send error:', err);
-        }
-      }
-
-      // 2. Cross-tab synchronized custom events
-      window.dispatchEvent(new CustomEvent('uber_ride_started', { detail: started }));
-
-      // 3. Cross-device remote active trip update
-      const remoteRes = await updateRemoteActiveTrip(started.id, {
-        status: 'in_progress',
-        driverId: started.driverId,
-        driverName: started.driverName
-      });
-      if (!remoteRes) {
-        await syncRemoteActiveTrip(started);
-      }
-    } else {
+  const handleVerifyOtp = async (event) => {
+    event.preventDefault();
+    const previous = activeTripRef.current;
+    if (!previous || mutationRef.current) return;
+    if (pinInput.trim() !== String(previous.pin || previous.otp)) {
       setPinError('Incorrect PIN. Please ask the rider to confirm the 4 digits displayed on their Uber app.');
+      return;
     }
+    const trip = await transitionTrip(previous, 'in_progress', previous.driverId, pinInput.trim());
+    if (activeTripRef.current?.id !== previous.id) return;
+    if (trip?.status === 'in_progress') showTrip(trip);
+    else setPinError('Could not start the trip. Please try again.');
   };
 
   const handleCompleteTrip = async () => {
-    if (!activeTrip) return;
-    lastLocalMutationTsRef.current = Date.now();
-    const completedFare = Number(activeTrip.fare) || 150;
-    const targetDriverId = activeTrip.driverId || activeTrip.driver?.id || selectedDriverId;
-    const completed = { ...activeTrip, status: 'completed' };
-
-    setCompletedTripData(completed);
-    setActiveTrip(null);
-    activeTripRef.current = null;
-    addRideToHistory(completed);
-    setPinInput('');
-    setPinError('');
-    setTripStep('idle');
-    setShowDriverCollectModal(true);
-    setDriverCollected(false);
-    setRiderRating(5);
-
-    // 1. Credit driver in local state & overrides
-    creditDriverEarnings(targetDriverId, completedFare);
-
-    // 2. Persist to database via API
+    const active = activeTripRef.current;
+    if (active?.status !== 'in_progress' || mutationRef.current) return;
+    mutationRef.current = true;
+    setCompletingTrip(true);
+    setCompletionError('');
     try {
-      await creditDriverTripEarnings(targetDriverId, completedFare);
-    } catch (_) {}
-
-    // 3. Immediately reflect new earnings in UI
-    setFleetList((prev) =>
-      prev.map((d) => {
-        if (d.id === targetDriverId) {
-          const currentEarn = parseFloat(String(d.todayEarnings || '0').replace(/[^0-9.]/g, '')) || 0;
-          const currentTrips = parseInt(d.todayTrips || 0, 10) || 0;
-          const currentLifetime = parseInt(d.trips || 0, 10) || 0;
-          return {
-            ...d,
-            todayEarnings: (currentEarn + completedFare).toFixed(2),
-            todayTrips: currentTrips + 1,
-            trips: currentLifetime + 1
-          };
-        }
-        return d;
-      })
-    );
-
-    // 4. WebSocket real-time broadcast to rider
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      try {
-        wsRef.current.send(
-          JSON.stringify({
-            type: 'RIDE_COMPLETED',
-            rideId: activeTrip.rideId || activeTrip.id,
-            riderId: activeTrip.riderId,
-            fare: completedFare,
-            driverId: targetDriverId
-          })
-        );
-      } catch (_) {}
+      const trip = await completeFleetTrip(active);
+      setRemoteTrips((trips) => trips.filter((entry) => entry.id !== trip.id));
+      showCompletedTrip(trip);
+    } catch (err) {
+      if (activeTripRef.current?.id === active.id) setCompletionError(err.message);
+    } finally {
+      mutationRef.current = false;
+      setCompletingTrip(false);
     }
+  };
 
-    // 5. Cross-tab and in-window notifications to Rider
-    try {
-      localStorage.setItem('uber_trip_completion_broadcast', JSON.stringify({ ...completed, _ts: Date.now() }));
-    } catch (_) {}
-    window.dispatchEvent(new CustomEvent('uber_ride_completed', { detail: completed }));
-    saveActiveTrip(completed, activeTrip.riderId, false);
-
-    // 6. Cross-device remote active trip update
-    const remoteRes = await updateRemoteActiveTrip(completed.id, {
-      status: 'completed',
-      driverId: targetDriverId,
-      driverName: activeTrip.driverName || activeDriver.name,
-      fare: completedFare
-    });
-    if (!remoteRes) {
-      await syncRemoteActiveTrip(completed);
-    }
+  const handleCollectPayment = async () => {
+    if (!completedTripData) return;
+    const { id, driverId } = completedTripData;
+    const result = await settleRemoteTrip(id, 'driver', driverId);
+    if (result?.trip?.driverSettledAt) setDriverCollected(true);
   };
 
   const handleDriverFinishSettlement = () => {
-    const finishedTripId = completedTripData?.id || activeTripRef.current?.id;
     setShowDriverCollectModal(false);
     setCompletedTripData(null);
-    if (finishedTripId) {
-      deleteRemoteActiveTrip(finishedTripId).catch(() => {});
-      try {
-        const raw = localStorage.getItem('uber_active_trips_map');
-        if (raw) {
-          const map = JSON.parse(raw);
-          delete map[finishedTripId];
-          localStorage.setItem('uber_active_trips_map', JSON.stringify(map));
-        }
-      } catch (_) {}
-    }
-    saveActiveTrip(null, finishedTripId, true);
-    handleResetTrip();
   };
 
-  const handleResetTrip = () => {
-    activeTripRef.current = null;
-    setActiveTrip(null);
-    setIncomingOffer(null);
-    saveActiveTrip(null, null, false);
-    setPinInput('');
-    setPinError('');
-    setTripStep('idle');
-  };
+  const handleResetTrip = () => invalidateTripSnapshot();
 
   return (
     <div className="min-h-screen bg-neutral-950 text-white font-sans flex flex-col page-transition">
@@ -1092,10 +621,8 @@ export default function DriverPage() {
                   const isMatch = compatible.some((c) => c.id === d.id);
                   const isSelected = d.id === selectedDriverId;
                   const isDriverOnline = driverOnlineMap[d.id] !== false;
-                  const isOnTrip = getAllActiveTrips().some(
-                    (t) =>
-                      ['accepted', 'arrived', 'in_progress'].includes(t.status) &&
-                      t.driverId === d.id
+                  const isOnTrip = d.status === 'inRide' || remoteTrips.some(
+                    (trip) => trip.driverId === d.id && ['accepted', 'arrived', 'in_progress'].includes(trip.status)
                   );
                   const isDeclined =
                     incomingOffer &&
@@ -1371,12 +898,14 @@ export default function DriverPage() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setChatOpen(true)}
+                    onClick={openChat}
                     className="p-2.5 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-white transition flex items-center space-x-1 cursor-pointer"
                     title="Chat with Rider"
+                    aria-label={unread ? "Chat with Rider (" + unread + " unread)" : "Chat with Rider"}
                   >
                     <MessageSquare className="w-4 h-4 text-blue-400" />
                     <span className="text-xs font-bold hidden sm:inline">Chat</span>
+                    <UnreadMessageBadge count={unread} />
                   </button>
                 </div>
               </div>
@@ -1468,10 +997,12 @@ export default function DriverPage() {
                   <button
                     type="button"
                     onClick={handleCompleteTrip}
+                    disabled={completingTrip}
                     className="w-full h-12 bg-rose-600 hover:bg-rose-500 text-white font-extrabold text-sm rounded-xl transition shadow"
                   >
                     Complete Trip (Dropoff Passenger)
                   </button>
+                  {completionError && <p role="alert" className="text-xs text-red-400">{completionError}</p>}
                 </div>
               )}
 
@@ -1519,24 +1050,21 @@ export default function DriverPage() {
       </main>
 
       {/* Real-Time VoIP Audio Call Modal */}
-      {callState && callState.status !== 'ended' && (
-        <ActiveCallModal
-          callState={callState}
-          currentRole="driver"
-          onClose={() => setCallState(null)}
-        />
-      )}
+      {callState && <ActiveCallModal callState={callState} currentRole="driver" />}
+
+      <TripMessageNotification message={notice} senderName={notice?.senderName || 'your rider'} onOpen={openChat} />
 
       {/* Real-Time In-Trip Driver Chat Modal */}
       {chatOpen && activeTrip && (
         <ActiveChatModal
-          rideId={activeTrip.id}
+          key={chatRideId}
+          rideId={chatRideId}
           currentRole="driver"
-          currentUserId={activeDriver.id}
+          currentUserId={selectedDriverId}
           currentUserName={activeDriver.name}
-          targetId={activeTrip.riderId || 'rider_raghav'}
+          targetId={activeTrip.riderId}
           targetName={activeTrip.riderName || 'Rider Passenger'}
-          onClose={() => setChatOpen(false)}
+          onClose={() => setOpenChatId(null)}
         />
       )}
 
@@ -1595,7 +1123,7 @@ export default function DriverPage() {
                 {!driverCollected ? (
                   <button
                     type="button"
-                    onClick={() => setDriverCollected(true)}
+                    onClick={handleCollectPayment}
                     className="w-full py-3.5 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black font-extrabold text-sm shadow-xl transition flex items-center justify-center space-x-2 active:scale-98"
                   >
                     <CreditCard className="w-4 h-4 text-black" />

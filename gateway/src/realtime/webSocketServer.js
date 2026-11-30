@@ -1,11 +1,14 @@
 const { WebSocketServer } = require('ws');
+const { randomUUID } = require('node:crypto');
 const jwt = require('jsonwebtoken');
 const { publisher, subscriber } = require('../config/redis');
+const { pool } = require('../config/db');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'dev-jwt-secret-change-me';
 
 // Maps userId -> Set of active WebSocket connections
 const userSockets = new Map();
+const userSubscriptions = new Map();
 
 function initWebSocketServer(httpServer) {
     const wss = new WebSocketServer({ noServer: true });
@@ -45,55 +48,68 @@ function initWebSocketServer(httpServer) {
 
         if (!userSockets.has(userId)) {
             userSockets.set(userId, new Set());
-            // Subscribe to Redis channel for this user
-            subscriber.subscribe(`user:${userId}`).catch(console.error);
+            userSubscriptions.set(userId, subscriber.subscribe(`user:${userId}`).catch(console.error));
         }
         userSockets.get(userId).add(ws);
 
-        // Send welcome confirmation
-        ws.send(JSON.stringify({
-            type: 'CONNECTED',
-            data: { userId, role, message: 'Real-time WebSocket connected successfully' }
-        }));
+        // A client can request the latest call once its notification channel is ready.
+        userSubscriptions.get(userId).then(() => {
+            if (ws.readyState === ws.OPEN) {
+                ws.send(JSON.stringify({ type: 'CONNECTED', data: { userId, role } }));
+            }
+        });
+
+        const rideRooms = new Set();
+        ws.rideRooms = rideRooms;
 
         // Allow client to join ride-specific room or publish real-time events
         ws.on('message', async (raw) => {
             try {
                 const msg = JSON.parse(raw);
                 if (msg.action === 'SUBSCRIBE_RIDE' && msg.rideId) {
-                    subscriber.subscribe(`ride:${msg.rideId}`).catch(console.error);
+                    const { rows } = await pool.query(
+                        `SELECT 1 FROM trip_reservations
+                         WHERE trip_id = $1 AND (rider_id = $2 OR driver_id = $2)`,
+                        [msg.rideId, userId]
+                    );
+                    if (!rows.length) return;
+                    const channel = `ride:${msg.rideId}`;
+                    if (!rideRooms.has(channel)) {
+                        rideRooms.add(channel);
+                        await subscriber.subscribe(channel);
+                    }
                     ws.send(JSON.stringify({ type: 'SUBSCRIBED', rideId: msg.rideId }));
                 }
 
                 // Chat message exchange between rider and driver
                 if (msg.type === 'CHAT_MESSAGE') {
-                    const { targetId, rideId } = msg;
+                    const { targetId, rideId, text } = msg;
+                    if (typeof rideId !== 'string' || typeof targetId !== 'string' ||
+                        typeof text !== 'string' || !text.trim() || !['rider', 'driver'].includes(role)) return;
+                    const { rows } = await pool.query(
+                        `SELECT 1 FROM trip_reservations WHERE trip_id = $1 AND
+                         CASE $4::text WHEN 'rider' THEN rider_id = $2 AND driver_id = $3
+                                      ELSE driver_id = $2 AND rider_id = $3 END`,
+                        [rideId, userId, targetId, role]
+                    );
+                    if (!rows.length) return;
+
                     const eventPayload = {
                         type: 'CHAT_MESSAGE',
+                        id: typeof msg.id === 'string' && msg.id ? msg.id : randomUUID(),
                         rideId,
-                        fromRole: msg.fromRole || role,
+                        fromRole: role,
                         senderId: userId,
                         senderName: msg.senderName || (role === 'rider' ? 'Rider' : 'Driver'),
                         targetId,
-                        text: msg.text,
+                        text: text.trim(),
                         timestamp: msg.timestamp || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
                     };
                     const jsonPayload = JSON.stringify(eventPayload);
 
-                    if (targetId) {
-                        await publisher.publish(`user:${targetId}`, jsonPayload).catch(() => {});
-                        if (userSockets.has(targetId)) {
-                            for (const targetWs of userSockets.get(targetId)) {
-                                if (targetWs.readyState === ws.OPEN) {
-                                    targetWs.send(jsonPayload);
-                                }
-                            }
-                        }
-                    }
-
-                    if (rideId) {
-                        await publisher.publish(`ride:${rideId}`, jsonPayload).catch(() => {});
-                    }
+                    await Promise.all(
+                        [userId, targetId].map((id) => publisher.publish(`user:${id}`, jsonPayload))
+                    );
                 }
 
                 // In-App Call Signaling: Initiate Call
@@ -112,13 +128,6 @@ function initWebSocketServer(httpServer) {
 
                     if (targetId) {
                         await publisher.publish(`user:${targetId}`, callPayload).catch(() => {});
-                        if (userSockets.has(targetId)) {
-                            for (const targetWs of userSockets.get(targetId)) {
-                                if (targetWs.readyState === ws.OPEN) {
-                                    targetWs.send(callPayload);
-                                }
-                            }
-                        }
                     }
                 }
 
@@ -134,13 +143,6 @@ function initWebSocketServer(httpServer) {
 
                     if (targetId) {
                         await publisher.publish(`user:${targetId}`, acceptPayload).catch(() => {});
-                        if (userSockets.has(targetId)) {
-                            for (const targetWs of userSockets.get(targetId)) {
-                                if (targetWs.readyState === ws.OPEN) {
-                                    targetWs.send(acceptPayload);
-                                }
-                            }
-                        }
                     }
                 }
 
@@ -157,123 +159,26 @@ function initWebSocketServer(httpServer) {
 
                     if (targetId) {
                         await publisher.publish(`user:${targetId}`, endPayload).catch(() => {});
-                        if (userSockets.has(targetId)) {
-                            for (const targetWs of userSockets.get(targetId)) {
-                                if (targetWs.readyState === ws.OPEN) {
-                                    targetWs.send(endPayload);
-                                }
-                            }
-                        }
                     }
                 }
 
-                // Driver starts ride via OTP verification
-                if (msg.type === 'START_RIDE' || msg.type === 'TRIP_STARTED' || msg.action === 'START_RIDE') {
-                    const targetRiderId = msg.riderId || msg.data?.riderId || msg.data?.rider_id;
-                    const rideId = msg.rideId || msg.data?.rideId || msg.data?.id;
-                    const eventPayload = {
-                        type: 'TRIP_STARTED',
-                        data: {
-                            ...(msg.data || {}),
-                            status: 'in_progress',
-                            driverId: userId,
-                            rideId: rideId,
-                            timestamp: new Date().toISOString()
-                        }
-                    };
-                    const jsonPayload = JSON.stringify(eventPayload);
-
-                    if (targetRiderId) {
-                        await publisher.publish(`user:${targetRiderId}`, jsonPayload).catch(console.error);
-                    }
-                    if (rideId) {
-                        await publisher.publish(`ride:${rideId}`, jsonPayload).catch(console.error);
-                    }
-
-                    // Directly deliver to connected rider WebSocket(s) in this instance
-                    if (targetRiderId && userSockets.has(targetRiderId)) {
-                        const rSockets = userSockets.get(targetRiderId);
-                        for (const rws of rSockets) {
-                            if (rws.readyState === ws.OPEN) {
-                                rws.send(jsonPayload);
-                            }
-                        }
-                    }
-                }
-
-                // Driver completes ride
-                if (msg.type === 'RIDE_COMPLETED') {
-                    const targetRiderId = msg.riderId || msg.data?.riderId || msg.data?.rider_id;
-                    const rideId = msg.rideId || msg.data?.rideId || msg.data?.id;
-                    const eventPayload = {
-                        type: 'RIDE_COMPLETED',
-                        data: {
-                            ...(msg.data || {}),
-                            status: 'completed',
-                            driverId: userId,
-                            rideId: rideId,
-                            fare: msg.fare || msg.data?.fare,
-                            timestamp: new Date().toISOString()
-                        }
-                    };
-                    const jsonPayload = JSON.stringify(eventPayload);
-
-                    if (targetRiderId) {
-                        await publisher.publish(`user:${targetRiderId}`, jsonPayload).catch(() => {});
-                        if (userSockets.has(targetRiderId)) {
-                            for (const rws of userSockets.get(targetRiderId)) {
-                                if (rws.readyState === ws.OPEN) {
-                                    rws.send(jsonPayload);
-                                }
-                            }
-                        }
-                    }
-                    if (rideId) {
-                        await publisher.publish(`ride:${rideId}`, jsonPayload).catch(() => {});
-                    }
-                }
-
-                // Driver accepts ride
-                if (msg.type === 'RIDE_ACCEPTED' || msg.type === 'RIDE_OFFER_ACCEPTED') {
-                    const targetRiderId = msg.riderId || msg.data?.riderId || msg.data?.rider_id;
-                    const rideId = msg.rideId || msg.data?.rideId || msg.data?.id;
-                    const eventPayload = {
-                        type: 'RIDE_ACCEPTED',
-                        data: {
-                            ...(msg.data || {}),
-                            status: 'accepted',
-                            driverId: userId,
-                            rideId: rideId,
-                            timestamp: new Date().toISOString()
-                        }
-                    };
-                    const jsonPayload = JSON.stringify(eventPayload);
-
-                    if (targetRiderId) {
-                        await publisher.publish(`user:${targetRiderId}`, jsonPayload).catch(() => {});
-                        if (userSockets.has(targetRiderId)) {
-                            for (const rws of userSockets.get(targetRiderId)) {
-                                if (rws.readyState === ws.OPEN) {
-                                    rws.send(jsonPayload);
-                                }
-                            }
-                        }
-                    }
-                    if (rideId) {
-                        await publisher.publish(`ride:${rideId}`, jsonPayload).catch(() => {});
-                    }
-                }
             } catch (_) { }
         });
 
         // Cleanup on disconnect
         ws.on('close', () => {
+            for (const channel of rideRooms) {
+                if (![...wss.clients].some((client) => client !== ws && client.rideRooms?.has(channel))) {
+                    subscriber.unsubscribe(channel).catch(console.error);
+                }
+            }
             console.log(`[ws] Client disconnected: user=${userId}`);
             const sockets = userSockets.get(userId);
             if (sockets) {
                 sockets.delete(ws);
                 if (sockets.size === 0) {
                     userSockets.delete(userId);
+                    userSubscriptions.delete(userId);
                     subscriber.unsubscribe(`user:${userId}`).catch(console.error);
                 }
             }
@@ -301,7 +206,7 @@ function initWebSocketServer(httpServer) {
             // 2. Ride broadcast (e.g. ride:58a53e83-...)
             if (channel.startsWith('ride:')) {
                 wss.clients.forEach((client) => {
-                    if (client.readyState === client.OPEN) {
+                    if (client.rideRooms?.has(channel) && client.readyState === client.OPEN) {
                         client.send(JSON.stringify(parsed));
                     }
                 });

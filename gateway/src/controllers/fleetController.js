@@ -18,8 +18,7 @@ exports.getAllDrivers = async (req, res, next) => {
         tier,
         vehicle_type AS "vehicleType",
         rating,
-        trips,
-        today_earnings AS "todayEarnings",
+          today_earnings AS "todayEarnings",
         today_trips AS "todayTrips",
         acceptance_rate AS "acceptanceRate",
         cancellation_rate AS "cancellationRate",
@@ -95,8 +94,6 @@ exports.updateDriver = async (req, res, next) => {
       currentLat,
       currentLng,
       heading,
-      todayEarnings,
-      todayTrips,
       trips,
       rating,
       acceptanceRate,
@@ -110,6 +107,7 @@ exports.updateDriver = async (req, res, next) => {
     let idx = 1;
 
     if (status !== undefined) {
+      if (!['available', 'offline'].includes(status)) throw new AppError(400, 'Invalid availability');
       updates.push(`status = $${idx++}`);
       values.push(status);
     }
@@ -124,18 +122,6 @@ exports.updateDriver = async (req, res, next) => {
     if (heading !== undefined) {
       updates.push(`heading = $${idx++}`);
       values.push(heading);
-    }
-    if (todayEarnings !== undefined) {
-      updates.push(`today_earnings = $${idx++}`);
-      values.push(todayEarnings);
-    }
-    if (todayTrips !== undefined) {
-      updates.push(`today_trips = $${idx++}`);
-      values.push(todayTrips);
-    }
-    if (trips !== undefined) {
-      updates.push(`trips = $${idx++}`);
-      values.push(trips);
     }
     if (rating !== undefined) {
       updates.push(`rating = $${idx++}`);
@@ -168,7 +154,7 @@ exports.updateDriver = async (req, res, next) => {
     const query = `
       UPDATE drivers
       SET ${updates.join(', ')}
-      WHERE id = $${idx}
+      WHERE id = $${idx} ${status !== undefined ? "AND status <> 'inRide'" : ''}
       RETURNING
         id,
         name,
@@ -194,7 +180,10 @@ exports.updateDriver = async (req, res, next) => {
 
     const { rows } = await pool.query(query, values);
     if (rows.length === 0) {
-      throw new AppError(404, `Driver with ID ${id} not found`);
+      if (status !== undefined && (await pool.query('SELECT 1 FROM drivers WHERE id = $1', [id])).rowCount) {
+        throw new AppError(409, 'Driver is on a trip');
+      }
+      throw new AppError(404, 'Driver not found');
     }
 
     res.json({ message: 'Driver updated successfully in database', driver: rows[0] });
@@ -294,62 +283,18 @@ exports.updateRider = async (req, res, next) => {
   }
 };
 
-/**
- * POST /fleet/drivers/:id/credit-trip
- * Credits earnings and increments trip count for a driver upon trip completion
- */
+// Compatibility endpoint for callers that need the balance after completion.
 exports.creditTrip = async (req, res, next) => {
   try {
-    const { id } = req.params;
-    const fare = Number(req.body.fare) || 0;
-
+    const { tripId } = req.body || {};
+    if (!tripId) throw new AppError(400, 'tripId is required');
     const { rows } = await pool.query(
-      `UPDATE drivers
-       SET today_earnings = COALESCE(today_earnings, 0) + $1,
-           today_trips = COALESCE(today_trips, 0) + 1,
-           trips = COALESCE(trips, 0) + 1,
-           status = 'available',
-           updated_at = now()
-       WHERE id = $2
-       RETURNING
-         id,
-         name,
-         email,
-         phone,
-         vehicle,
-         plate,
-         tier,
-         vehicle_type AS "vehicleType",
-         rating,
-         trips,
-         today_earnings AS "todayEarnings",
-         today_trips AS "todayTrips",
-         acceptance_rate AS "acceptanceRate",
-         cancellation_rate AS "cancellationRate",
-         online_hours AS "onlineHours",
-         stationed_area AS "stationedArea",
-         current_lat AS "currentLat",
-         current_lng AS "currentLng",
-         heading,
-         status;`,
-      [fare, id]
+      `SELECT d.id, d.today_earnings AS "todayEarnings", d.today_trips AS "todayTrips", d.trips, d.status
+       FROM drivers d JOIN trip_credits c ON c.driver_id = d.id
+       WHERE c.trip_id = $1 AND d.id = $2`,
+      [tripId, req.params.id]
     );
-
-    if (rows.length === 0) {
-      throw new AppError(404, `Driver with ID ${id} not found`);
-    }
-
-    // Also increment trips count in users table
-    try {
-      await pool.query(
-        `UPDATE users
-         SET trips = COALESCE(trips, 0) + 1,
-             updated_at = now()
-         WHERE email = $1;`,
-        [rows[0].email]
-      );
-    } catch (_) {}
-
+    if (!rows[0]) throw new AppError(404, 'No credit for this trip and driver');
     res.json({ success: true, driver: rows[0] });
   } catch (err) {
     next(err);
@@ -383,18 +328,7 @@ exports.getAllUsers = async (req, res, next) => {
   }
 };
 
-/**
- * GET /fleet/active-trips
- * Returns all active trips across devices
- */
-exports.getAllActiveTrips = async (req, res, next) => {
-  try {
-    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-    res.set('Pragma', 'no-cache');
-    res.set('Expires', '0');
-
-    const { rows } = await pool.query(
-      `SELECT
+const tripSelect = `SELECT
         t.id,
         t.rider_id AS "riderId",
         t.rider_name AS "riderName",
@@ -420,17 +354,46 @@ exports.getAllActiveTrips = async (req, res, next) => {
         t.car_position AS "carPosition",
         t.call_state AS "callState",
         t.created_at AS "createdAt",
-        t.updated_at AS "updatedAt"
+        t.updated_at AS "updatedAt",
+        t.ended_at AS "endedAt",
+        t.rider_settled_at AS "riderSettledAt",
+        t.rider_payment AS "riderPayment",
+        t.driver_settled_at AS "driverSettledAt"
        FROM active_trips t
        LEFT JOIN drivers d ON t.driver_id = d.id
-       WHERE (
-         t.status NOT IN ('completed', 'cancelled', 'no-driver-found')
-         AND t.created_at > now() - INTERVAL '3 hours'
-       ) OR (
-         t.status IN ('completed', 'no-driver-found')
-         AND t.updated_at > now() - INTERVAL '15 seconds'
-       )
-       ORDER BY t.created_at DESC;`
+`;
+const transitions = {
+  accepted: ['searching', 'requested'],
+  arrived: ['accepted'],
+  in_progress: ['arrived'],
+  completed: ['in_progress'],
+  'no-driver-found': ['searching', 'requested']
+};
+
+async function readTrip(id) {
+  const { rows } = await pool.query(`${tripSelect} WHERE t.id::text = $1`, [id]);
+  return rows[0];
+}
+
+function lifecycleError(err) {
+  if (err.code === '23505') return new AppError(409, 'Rider or driver already has an open trip');
+  if (err.code === '23514') return new AppError(409, err.message);
+  return err;
+}
+
+function notifyTransition(trip, type) {
+  const { publisher } = require('../config/redis');
+  const data = { rideId: trip.id, riderId: trip.rider_id, driverId: trip.driver_id, status: trip.status };
+  for (const id of new Set([trip.rider_id, trip.driver_id].filter(Boolean))) {
+    publisher.publish(`user:${id}`, JSON.stringify({ type, data })).catch(() => {});
+  }
+}
+
+exports.getAllActiveTrips = async (_req, res, next) => {
+  try {
+    res.set('Cache-Control', 'no-store');
+    const { rows } = await pool.query(
+      `${tripSelect} WHERE trip_is_open(t.status) ORDER BY t.created_at DESC, t.id DESC`
     );
     res.json({ trips: rows });
   } catch (err) {
@@ -438,208 +401,202 @@ exports.getAllActiveTrips = async (req, res, next) => {
   }
 };
 
-/**
- * POST /fleet/active-trips
- * Creates or updates an active trip across devices (without regressing status)
- */
+exports.getActiveTripById = async (req, res, next) => {
+  try {
+    res.set('Cache-Control', 'no-store');
+    const trip = await readTrip(req.params.id);
+    if (!trip) throw new AppError(404, 'Trip not found');
+    res.json({ trip });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// POST is create-only. Retries of an existing ID never change its stored state.
 exports.saveActiveTrip = async (req, res, next) => {
   try {
     const trip = req.body || {};
-    if (!trip.id) {
-      throw new AppError(400, 'trip.id is required');
+    const { id, riderId, riderEmail, source, destination } = trip;
+    const fare = Number(trip.fare);
+    const pin = String(trip.pin || trip.otp || '');
+    if (typeof id !== 'string' || !id || typeof riderId !== 'string' || !riderId.trim() ||
+        !source || !destination || trip.fare == null || !Number.isFinite(fare) || fare < 0 ||
+        !/^\d{4}$/.test(pin)) {
+      throw new AppError(400, 'Trip ID, rider, route, fare and four-digit PIN are required');
+    }
+    if (trip.status && !['searching', 'requested'].includes(trip.status)) {
+      throw new AppError(409, 'A new trip must begin with a search');
     }
 
-    const { rows } = await pool.query(
+    const { rows: accounts } = await pool.query(
+      `SELECT id::text AS id FROM users
+       WHERE role = 'rider' AND (id::text = $1 OR lower(email) = lower(NULLIF($2, '')))
+       ORDER BY (id::text = $1) DESC LIMIT 2`,
+      [riderId, riderEmail || '']
+    );
+    const canonicalId = accounts[0]?.id === riderId || accounts.length === 1 ? accounts[0].id : riderId;
+
+    await pool.query(
       `INSERT INTO active_trips (
         id, rider_id, rider_name, rider_email, rider_phone, rider_rating,
-        driver_id, driver_name, tier, fare, otp, pin, status,
-        source, destination, route_coordinates, car_position, call_state, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, now())
-      ON CONFLICT (id) DO UPDATE SET
-        rider_email = COALESCE(EXCLUDED.rider_email, active_trips.rider_email),
-        driver_id = COALESCE(EXCLUDED.driver_id, active_trips.driver_id),
-        driver_name = COALESCE(EXCLUDED.driver_name, active_trips.driver_name),
-        call_state = COALESCE(EXCLUDED.call_state, active_trips.call_state),
-        status = CASE
-          WHEN (
-            CASE active_trips.status
-              WHEN 'searching' THEN 1
-              WHEN 'requested' THEN 1
-              WHEN 'accepted' THEN 2
-              WHEN 'arrived' THEN 3
-              WHEN 'in_progress' THEN 4
-              WHEN 'completed' THEN 5
-              WHEN 'cancelled' THEN 5
-              WHEN 'no-driver-found' THEN 5
-              ELSE 0
-            END
-          ) <= (
-            CASE EXCLUDED.status
-              WHEN 'searching' THEN 1
-              WHEN 'requested' THEN 1
-              WHEN 'accepted' THEN 2
-              WHEN 'arrived' THEN 3
-              WHEN 'in_progress' THEN 4
-              WHEN 'completed' THEN 5
-              WHEN 'cancelled' THEN 5
-              WHEN 'no-driver-found' THEN 5
-              ELSE 0
-            END
-          ) THEN EXCLUDED.status
-          ELSE active_trips.status
-        END,
-        fare = EXCLUDED.fare,
-        otp = COALESCE(EXCLUDED.otp, active_trips.otp),
-        pin = COALESCE(EXCLUDED.pin, active_trips.pin),
-        car_position = COALESCE(EXCLUDED.car_position, active_trips.car_position),
-        updated_at = now()
-      RETURNING *;`,
-      [
-        trip.id,
-        trip.riderId || trip.rider_id || null,
-        trip.riderName || trip.rider_name || 'Rider',
-        trip.riderEmail || trip.rider_email || null,
-        trip.riderPhone || trip.rider_phone || null,
-        trip.riderRating || trip.rider_rating || '5.00 ★',
-        trip.driverId || trip.driver_id || null,
-        trip.driverName || trip.driver_name || null,
-        trip.tier || 'uber_go',
-        Number(trip.fare) || 0,
-        trip.otp || trip.pin || '1234',
-        trip.pin || trip.otp || '1234',
-        trip.status || 'searching',
-        JSON.stringify(trip.source || trip.pickup || {}),
-        JSON.stringify(trip.destination || trip.dropoff || {}),
-        JSON.stringify(trip.routeCoordinates || []),
-        trip.carPosition ? JSON.stringify(trip.carPosition) : null,
-        trip.callState || trip.call_state ? JSON.stringify(trip.callState || trip.call_state) : null
-      ]
+        tier, fare, otp, pin, status, source, destination, route_coordinates
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, 'searching', $10, $11, $12)
+      ON CONFLICT (id) DO NOTHING`,
+      [id, canonicalId, trip.riderName || 'Rider', riderEmail, trip.riderPhone, trip.riderRating,
+        trip.tier || 'uber_go', fare, pin, JSON.stringify(source), JSON.stringify(destination),
+        JSON.stringify(trip.routeCoordinates || [])]
     );
 
-    res.json({ success: true, trip: rows[0] });
+    const saved = await readTrip(id);
+    if (saved?.riderId !== canonicalId || !['searching', 'requested'].includes(saved.status)) {
+      throw new AppError(409, 'Trip already exists');
+    }
+    res.status(201).json({ trip: saved });
   } catch (err) {
-    next(err);
+    next(lifecycleError(err));
   }
 };
 
-/**
- * PATCH /fleet/active-trips/:id
- * Partial update for active trip (e.g. status accepted, pin verified, call state)
- */
 exports.updateActiveTrip = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { status, driverId, driverName, carPosition, fare, callState } = req.body || {};
-
-    const updates = [];
-    const values = [];
-    let idx = 1;
-
-    if (status) {
-      updates.push(`status = $${idx++}`);
-      values.push(status);
+    const { status, driverId, pin, carPosition } = req.body || {};
+    if (!status) {
+      if (!carPosition) throw new AppError(400, 'No trip update provided');
+      const result = await pool.query(
+        `UPDATE active_trips SET car_position = $2, updated_at = now()
+         WHERE id::text = $1 AND trip_is_open(status)`,
+        [id, JSON.stringify(carPosition)]
+      );
+      if (!result.rowCount) throw new AppError(409, 'Trip is closed or missing');
+      return res.json({ trip: await readTrip(id) });
     }
-    if (driverId) {
-      updates.push(`driver_id = $${idx++}`);
-      values.push(driverId);
-    }
-    if (driverName) {
-      updates.push(`driver_name = $${idx++}`);
-      values.push(driverName);
-    }
-    if (carPosition) {
-      updates.push(`car_position = $${idx++}`);
-      values.push(JSON.stringify(carPosition));
-    }
-    if (fare !== undefined) {
-      updates.push(`fare = $${idx++}`);
-      values.push(Number(fare));
-    }
-    if (callState !== undefined) {
-      updates.push(`call_state = $${idx++}`);
-      values.push(callState ? JSON.stringify(callState) : null);
+    if (!Object.hasOwn(transitions, status) || (status !== 'no-driver-found' && !driverId)) {
+      throw new AppError(400, 'A valid transition and its assigned driver are required');
     }
 
-    if (updates.length === 0) {
-      return res.json({ message: 'No updates provided' });
+    const { rows } = await pool.query(
+      `UPDATE active_trips SET status = $2,
+         driver_id = CASE WHEN $2 = 'accepted' THEN $3 ELSE driver_id END,
+         driver_name = CASE WHEN $2 = 'accepted' THEN (SELECT name FROM drivers WHERE id = $3) ELSE driver_name END,
+         updated_at = now()
+       WHERE id::text = $1 AND status = ANY($4::text[])
+         AND CASE WHEN $2 IN ('accepted', 'no-driver-found')
+                  THEN driver_id IS NULL ELSE driver_id = $3 END
+         AND ($2 <> 'in_progress' OR COALESCE(pin, otp) = $5)
+       RETURNING *`,
+      [id, status, driverId || null, transitions[status], pin || null]
+    );
+
+    const trip = await readTrip(id);
+    if (!trip) throw new AppError(404, 'Trip not found');
+    if (!rows[0] && (trip.status !== status || (driverId && trip.driverId !== driverId) ||
+        (status === 'in_progress' && String(trip.pin || trip.otp) !== String(pin)))) {
+      throw new AppError(409, 'Trip changed or is already assigned');
     }
+    if (rows[0]) notifyTransition(rows[0], {
+      accepted: 'RIDE_ACCEPTED', arrived: 'RIDE_ARRIVED', in_progress: 'TRIP_STARTED',
+      completed: 'RIDE_COMPLETED', 'no-driver-found': 'NO_DRIVER_FOUND'
+    }[status]);
+    res.json({ trip });
+  } catch (err) {
+    next(lifecycleError(err));
+  }
+};
 
-    updates.push(`updated_at = now()`);
-    values.push(id);
-
-    const query = `
-      UPDATE active_trips
-      SET ${updates.join(', ')}
-      WHERE id = $${idx}
-      RETURNING *;
-    `;
-
-    const { rows } = await pool.query(query, values);
-    if (rows.length === 0) {
-      throw new AppError(404, `Trip ${id} not found`);
+exports.settleActiveTrip = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { role, participantId, payment } = req.body || {};
+    if (!['rider', 'driver'].includes(role) || !participantId) {
+      throw new AppError(400, 'Settlement requires a trip participant');
     }
-
-    res.json({ success: true, trip: rows[0] });
+    const settledAt = role === 'rider' ? 'rider_settled_at' : 'driver_settled_at';
+    const participant = role === 'rider' ? 'rider_id' : 'driver_id';
+    const values = [id, participantId];
+    let paymentUpdate = '';
+    if (role === 'rider') {
+      const { method, tip = 0 } = payment || {};
+      if (payment && (typeof method !== 'string' || method.length > 40 ||
+          !Number.isFinite(tip) || tip < 0)) throw new AppError(400, 'Invalid payment details');
+      values.push(payment ? JSON.stringify({ method, tip }) : null);
+      paymentUpdate = ', rider_payment = CASE WHEN rider_settled_at IS NULL THEN $3::jsonb ELSE rider_payment END';
+    }
+    const { rowCount } = await pool.query(
+      `UPDATE active_trips SET ${settledAt} = COALESCE(${settledAt}, now())${paymentUpdate}
+       WHERE id::text = $1 AND status = 'completed' AND ${participant} = $2`,
+      values
+    );
+    if (!rowCount) throw new AppError(409, 'Only a completed trip can be settled by its participant');
+    res.json({ trip: await readTrip(id) });
   } catch (err) {
     next(err);
   }
 };
 
-/**
- * POST /fleet/active-trips/:id/call
- * Sets or updates active voice call state for trip
- */
 exports.setCallState = async (req, res, next) => {
   try {
     const { id } = req.params;
     const callState = req.body || {};
-
-    const { rows } = await pool.query(
-      `UPDATE active_trips
-       SET call_state = $1, updated_at = now()
-       WHERE id = $2
-       RETURNING id, call_state AS "callState";`,
-      [JSON.stringify(callState), id]
-    );
-
-    if (rows.length === 0) {
-      throw new AppError(404, `Trip ${id} not found`);
+    const { rideId, status, startedAt, callId, callerRole, callerId, targetId } = callState;
+    if (rideId !== id || !Number.isSafeInteger(startedAt) ||
+        !['ringing', 'connected', 'ended'].includes(status) ||
+        !['rider', 'driver'].includes(callerRole) || !callerId || !targetId ||
+        (callId !== undefined && (typeof callId !== 'string' || !callId))) {
+      throw new AppError(400, 'Invalid trip call');
     }
 
-    res.json({ success: true, callState: rows[0].callState });
+    const { rows } = await pool.query(
+      `UPDATE active_trips SET call_state = $1::jsonb, updated_at = now()
+       WHERE id::text = $2 AND trip_is_open(status)
+         AND CASE $6::text
+           WHEN 'rider' THEN rider_id = $7 AND driver_id = $8
+           ELSE driver_id = $7 AND rider_id = $8
+         END
+         AND (
+           ($3::text = 'ringing' AND (call_state IS NULL OR call_state->>'startedAt' IS NULL OR (
+             call_state->>'status' = 'ended' AND
+             CASE WHEN jsonb_typeof(call_state->'startedAt') = 'number'
+                  THEN (call_state->>'startedAt')::numeric < $4::numeric ELSE true END
+           )))
+           OR (
+             COALESCE(call_state->>'callId', call_state->>'startedAt') = $5
+             AND call_state->>'startedAt' = $4::numeric::text
+             AND (($3 = 'connected' AND call_state->>'status' = 'ringing')
+               OR ($3 = 'ended' AND call_state->>'status' IN ('ringing', 'connected')))
+           )
+         ) RETURNING call_state AS "callState"`,
+      [JSON.stringify(callState), id, status, startedAt, callId || String(startedAt), callerRole, callerId, targetId]
+    );
+    if (rows[0]) {
+      const saved = rows[0].callState;
+      const { publisher } = require('../config/redis');
+      const event = JSON.stringify({ type: 'TRIP_CALL_STATE', data: { rideId: id, callState: saved } });
+      for (const participant of new Set([saved.callerId, saved.targetId])) {
+        publisher.publish(`user:${participant}`, event).catch(() => {});
+      }
+      return res.json({ success: true, callState: saved });
+    }
+
+    const trip = await readTrip(id);
+    if (!trip) throw new AppError(404, 'Trip not found');
+    const saved = trip.callState;
+    if (saved?.startedAt === startedAt && saved.callId === callId && saved.status === status) {
+      return res.json({ success: true, callState: saved });
+    }
+    throw new AppError(409, 'Call already changed or the trip has ended');
   } catch (err) {
     next(err);
   }
 };
 
-/**
- * DELETE /fleet/active-trips/:id/call
- * Clears voice call state for trip
- */
 exports.endCallState = async (req, res, next) => {
   try {
-    const { id } = req.params;
     await pool.query(
       `UPDATE active_trips
-       SET call_state = NULL, updated_at = now()
-       WHERE id = $1;`,
-      [id]
-    );
-    res.json({ success: true, message: 'Call ended' });
-  } catch (err) {
-    next(err);
-  }
-};
-
-/**
- * DELETE /fleet/active-trips/:id
- */
-exports.clearActiveTrip = async (req, res, next) => {
-  try {
-    const { id } = req.params;
-    await pool.query(
-      "DELETE FROM active_trips WHERE id = $1;",
-      [id]
+       SET call_state = call_state || '{"status":"ended"}'::jsonb, updated_at = now()
+       WHERE id::text = $1 AND trip_is_open(status) AND call_state->>'status' IN ('ringing', 'connected')`,
+      [req.params.id]
     );
     res.json({ success: true });
   } catch (err) {
@@ -647,4 +604,19 @@ exports.clearActiveTrip = async (req, res, next) => {
   }
 };
 
-
+// Keep terminal rows so a replayed create can never recreate a cancelled ride.
+exports.clearActiveTrip = async (req, res, next) => {
+  try {
+    const { rows } = await pool.query(
+      `UPDATE active_trips SET status = 'cancelled', updated_at = now()
+       WHERE id::text = $1 AND status IN ('searching', 'requested', 'accepted', 'arrived') RETURNING *`,
+      [req.params.id]
+    );
+    const trip = await readTrip(req.params.id);
+    if (trip?.status === 'in_progress') throw new AppError(409, 'Trip has already started');
+    if (rows[0]) notifyTransition(rows[0], 'RIDE_CANCELLED');
+    res.json({ success: true, trip });
+  } catch (err) {
+    next(lifecycleError(err));
+  }
+};

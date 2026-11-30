@@ -185,6 +185,7 @@ export default function SplitDemoPage() {
         >
           <div className="flex-1 relative overflow-hidden bg-white">
             <RiderView
+              localDemo
               token={riderToken}
               riderId={activeRider.id}
               activeRider={activeRider}

@@ -1,14 +1,22 @@
-const { withTransaction } = require('../config/db');
 const rideModel = require('../models/rideModel');
-const driverModel = require('../models/driverModel');
 const matchingClient = require('../clients/matchingClient');
 const AppError = require('../utils/AppError');
 const notify = require('../utils/notify');
 const rabbitmq = require('../config/rabbitmq');
-// Rider requests the ride (fare-estimated -> requested)
+async function lifecycleChange(change) {
+    try {
+        return await change();
+    } catch (err) {
+        if (err.code === '23505' || err.code === '23514') {
+            throw new AppError(409, 'Rider or driver already has an open trip, or is unavailable');
+        }
+        throw err;
+    }
+}
+
 // Rider requests the ride (fare-estimated -> requested)
 async function requestRide(riderId, fareId) {
-    const ride = await rideModel.markRequested(fareId, riderId);
+    const ride = await lifecycleChange(() => rideModel.markRequested(fareId, riderId));
     if (!ride) {
         throw new AppError(409, 'fare not found, not yours, or already requested');
     }
@@ -43,19 +51,14 @@ async function respond(rideId, driverId, action) {
 
 // Atomic acceptance: ride -> accepted AND driver -> inRide
 async function accept(rideId, driverId) {
-    const ride = await withTransaction(async (client) => {
-        const updated = await rideModel.markAccepted(rideId, driverId, client);
-        if (!updated) return null;
-        await driverModel.setStatus(driverId, 'inRide', client);
-        return updated;
-    });
-
+    const ride = await lifecycleChange(() => rideModel.markAccepted(rideId, driverId));
     if (!ride) {
+        const existing = await rideModel.findById(rideId);
+        if (existing?.status === 'accepted' && existing.driver_id === driverId) return existing;
         throw new AppError(409, 'ride is not currently offered to you');
     }
-    // Push real-time event to rider and release offer lock
     notify(ride.rider_id, 'RIDE_ACCEPTED', { rideId, driverId });
-    notify.releaseDriverOffer(driverId);
+    notify.releaseDriverOffer(driverId, rideId);
     return ride;
 }
 
@@ -74,12 +77,12 @@ async function deny(rideId, driverId) {
 async function complete(rideId, driverId) {
     const ride = await rideModel.markCompleted(rideId, driverId);
     if (!ride) {
+        const existing = await rideModel.findById(rideId);
+        if (existing?.status === 'completed' && existing.driver_id === driverId) return existing;
         throw new AppError(409, 'no active ride to complete');
     }
 
-    await driverModel.setStatus(driverId, 'available');
     notify(ride.rider_id, 'RIDE_COMPLETED', { rideId, driverId, fare: Number(ride.fare) });
-    notify.releaseDriverOffer(driverId);
     return ride;
 }
 
@@ -96,12 +99,19 @@ async function getById(rideId) {
 }
 
 async function internalUpdate(rideId, fields) {
-    const ride = await rideModel.update(rideId, fields);
-    if (!ride) throw new AppError(404, 'not found or nothing to update');
+    const ride = await lifecycleChange(() => rideModel.updateOffer(rideId, fields));
+    if (!ride) throw new AppError(409, 'offer changed');
     return ride;
 }
 
+async function resumeMatching() {
+    await rideModel.expireAbandonedSearches();
+    const searches = await rideModel.findStalledSearches();
+    await Promise.allSettled(searches.map(({ id }) => matchingClient.startMatch(id)));
+}
+
 module.exports = {
+    resumeMatching,
     requestRide,
     getForUser,
     respond,

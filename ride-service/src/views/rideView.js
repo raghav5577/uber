@@ -11,6 +11,7 @@ function present(row) {
         source: row.source,
         destination: row.destination,
         status: row.status,
+        offerExpired: row.offer_expired === true,
         createdAt: row.created_at,
     };
 }

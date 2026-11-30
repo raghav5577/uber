@@ -4,7 +4,7 @@ const driverService = require('../services/driverService');
 const rideView = require('../views/rideView');
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ALLOWED_STATUS = ['requested', 'accepted', 'completed', 'no-driver-found'];
+const ALLOWED_STATUS = ['requested', 'no-driver-found'];
 
 // GET /internal/drivers/:id/status
 async function driverStatus(req, res) {
@@ -22,7 +22,7 @@ async function getRide(req, res) {
     res.json(rideView.present(ride));
 }
 
-// PATCH /internal/rides/:id  Body: { driverId?: string, status?: string }
+// PATCH /internal/rides/:id compares the expected assignment before changing an offer.
 async function updateRide(req, res) {
     if (!UUID_REGEX.test(req.params.id)) {
         throw new AppError(400, 'invalid ride UUID');
@@ -33,11 +33,15 @@ async function updateRide(req, res) {
         throw new AppError(400, 'invalid ride status');
     }
 
-    const fields = {};
-    if ('driverId' in body) fields.driverId = body.driverId;
-    if ('status' in body) fields.status = body.status;
+    const { driverId, expectedDriverId, status, expiredOnly = false } = body;
+    const validDriver = (id) => id === null || (typeof id === 'string' && id.length > 0);
+    if (!validDriver(driverId) || !validDriver(expectedDriverId) || typeof expiredOnly !== 'boolean' ||
+        (status === 'no-driver-found' && (driverId !== null || expectedDriverId !== null)) ||
+        (driverId !== null && expectedDriverId !== null)) {
+        throw new AppError(400, 'offer change requires a driver and expected assignment');
+    }
 
-    const ride = await rideService.internalUpdate(req.params.id, fields);
+    const ride = await rideService.internalUpdate(req.params.id, { driverId, expectedDriverId, status, expiredOnly });
     res.json(rideView.present(ride));
 }
 

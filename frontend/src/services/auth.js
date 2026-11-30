@@ -1,12 +1,13 @@
 // Uber Authentication & Multi-Account Store
 import { FLEET_DRIVERS } from '../constants/fleet';
-import { API_BASE, syncRemoteActiveTrip, deleteRemoteActiveTrip } from './api';
+import { API_BASE } from './api';
+import { isOpenTrip, matchesRider, mergeTripSnapshot } from './tripState.js';
 
 const RIDERS_STORAGE_KEY = 'uber_all_riders';
 const CURRENT_RIDER_KEY = 'uber_current_rider';
 const DRIVER_AUTH_KEY = 'uber_driver_partner_auth';
 const RIDE_HISTORY_KEY = 'uber_ride_history';
-const ACTIVE_TRIP_KEY = 'uber_active_trip';
+const TERMINAL_TRIP_PREFIX = 'uber_terminal_trip_';
 const ACTIVE_TRIPS_MAP_KEY = 'uber_active_trips_map';
 
 // Initial base rider
@@ -80,10 +81,7 @@ export function initAuthStorage() {
   if (!localStorage.getItem(RIDE_HISTORY_KEY)) {
     localStorage.setItem(RIDE_HISTORY_KEY, JSON.stringify([]));
   }
-  // Cleanse legacy unkeyed fake ride history so new accounts are completely empty
-  try {
-    localStorage.removeItem('uber_rider_history');
-  } catch (_) {}
+  localStorage.removeItem('uber_active_trip');
 }
 
 // Ensure storage initialized immediately
@@ -92,18 +90,8 @@ initAuthStorage();
 // Cross-tab synchronization via native storage events
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (e) => {
-    if (e.key === ACTIVE_TRIP_KEY) {
-      try {
-        const trip = e.newValue ? JSON.parse(e.newValue) : null;
-        window.dispatchEvent(new CustomEvent('uber_trip_updated', { detail: trip }));
-      } catch (err) {
-        console.error('Error parsing active trip from storage event', err);
-      }
-    } else if (e.key === 'uber_trip_completion_broadcast' && e.newValue) {
-      try {
-        const comp = JSON.parse(e.newValue);
-        window.dispatchEvent(new CustomEvent('uber_ride_completed', { detail: comp }));
-      } catch (_) {}
+    if (e.key === ACTIVE_TRIPS_MAP_KEY || e.key?.startsWith(TERMINAL_TRIP_PREFIX)) {
+      window.dispatchEvent(new Event('uber_trip_updated'));
     } else if (e.key === CURRENT_RIDER_KEY) {
       window.dispatchEvent(new Event('uber_auth_changed'));
     } else if (e.key === DRIVER_AUTH_KEY) {
@@ -454,175 +442,63 @@ export function logoutDriverPartner() {
 
 // --- Multi-Account Concurrent Active Trips & Isolated State ---
 
+function readTrips() {
+  try {
+    return JSON.parse(localStorage.getItem(ACTIVE_TRIPS_MAP_KEY)) || {};
+  } catch {
+    return {};
+  }
+}
+
+export function isLocallyClosedTrip(id) {
+  return Boolean(id && localStorage.getItem(TERMINAL_TRIP_PREFIX + id));
+}
+
 export function getAllActiveTrips() {
-  try {
-    const raw = localStorage.getItem(ACTIVE_TRIPS_MAP_KEY);
-    if (!raw) {
-      const single = localStorage.getItem(ACTIVE_TRIP_KEY);
-      if (!single) return [];
-      try {
-        const parsed = JSON.parse(single);
-        return parsed && !['completed', 'cancelled', 'no-driver-found'].includes(parsed.status) ? [parsed] : [];
-      } catch {
-        return [];
-      }
-    }
-    const map = JSON.parse(raw);
-    return Object.values(map).filter(
-      (t) =>
-        t &&
-        t.status !== 'completed' &&
-        t.status !== 'no-driver-found' &&
-        t.status !== 'cancelled'
-    );
-  } catch {
-    return [];
-  }
+  return Object.values(readTrips()).filter((trip) => isOpenTrip(trip) && !isLocallyClosedTrip(trip.id))
+    .sort((a, b) => Date.parse(b.createdAt || 0) - Date.parse(a.createdAt || 0));
 }
 
-export function getActiveTrip(riderOrDriverId = null) {
-  try {
-    const all = getAllActiveTrips();
-    if (!all || all.length === 0) return null;
-
-    const cleanPhone = (p) => (p || '').replace(/\D/g, '').slice(-10);
-    const currentRider = getCurrentRider();
-
-    const matchesRider = (t, rId, riderObj) => {
-      if (!t) return false;
-      if (rId && (t.riderId === rId || t.id === rId)) return true;
-      if (riderObj?.id && t.riderId === riderObj.id) return true;
-      if (riderObj?.email && t.riderEmail && t.riderEmail.toLowerCase() === riderObj.email.toLowerCase()) return true;
-      if (riderObj?.phone && t.riderPhone && cleanPhone(t.riderPhone) && cleanPhone(t.riderPhone) === cleanPhone(riderObj.phone)) return true;
-      return false;
-    };
-
-    if (riderOrDriverId) {
-      const isDriver = riderOrDriverId.startsWith('driver_') || riderOrDriverId.startsWith('fleet_');
-      if (isDriver) {
-        return all.find((t) => t && t.driverId === riderOrDriverId && ['accepted', 'arrived', 'in_progress'].includes(t.status)) || null;
-      }
-      return all.find((t) => {
-        if (!t || ['completed', 'cancelled', 'no-driver-found'].includes(t.status)) return false;
-        return matchesRider(t, riderOrDriverId, currentRider);
-      }) || null;
-    }
-
-    // If no ID specified, infer from current rider
-    if (currentRider?.id) {
-      return all.find((t) => {
-        if (!t || ['completed', 'cancelled', 'no-driver-found'].includes(t.status)) return false;
-        return matchesRider(t, currentRider.id, currentRider);
-      }) || null;
-    }
-
-    // Or check driver partner auth
-    const driverAuth = getDriverPartnerAuth();
-    const activeDrvId = driverAuth?.activeDriverId || driverAuth?.selectedDriverId;
-    if (driverAuth?.isLoggedIn && activeDrvId) {
-      return all.find((t) => t && t.driverId === activeDrvId && ['accepted', 'arrived', 'in_progress'].includes(t.status)) || null;
-    }
-
-    // Never leak another user's or driver's trip!
-    return null;
-  } catch {
-    return null;
-  }
+export function getActiveTrip(participantId = null) {
+  const rider = getCurrentRider();
+  const id = participantId || rider?.id || getDriverPartnerAuth()?.activeDriverId;
+  if (!id) return null;
+  return getAllActiveTrips().find((trip) => (
+    matchesRider(trip, id === rider?.id ? rider : { id }) || trip.driverId === id
+  )) || null;
 }
 
-export function saveActiveTrip(trip, targetEntityId = null, syncRemote = true) {
-  const deletedTripIds = [];
-  let savedTripPayload = trip;
+// Browser storage caches confirmed state. Only the API can transition a trip.
+export function saveActiveTrip(trip, tripId = trip?.id) {
+  if (!tripId) return null;
+  const map = readTrips();
+  if (trip && !isOpenTrip(trip)) {
+    localStorage.setItem(TERMINAL_TRIP_PREFIX + tripId, trip.status);
+  }
 
-  try {
-    const raw = localStorage.getItem(ACTIVE_TRIPS_MAP_KEY);
-    let map = raw ? JSON.parse(raw) : {};
-
-    if (!trip) {
-      // Clear specific trip
-      if (targetEntityId) {
-        Object.keys(map).forEach((k) => {
-          if (
-            map[k]?.riderId === targetEntityId ||
-            map[k]?.driverId === targetEntityId ||
-            map[k]?.riderEmail === targetEntityId ||
-            k === targetEntityId ||
-            map[k]?.id === targetEntityId
-          ) {
-            if (map[k]?.id) deletedTripIds.push(map[k].id);
-            delete map[k];
-          }
-        });
-      } else {
-        const currentRider = getCurrentRider();
-        if (currentRider?.id) {
-          Object.keys(map).forEach((k) => {
-            if (
-              map[k]?.riderId === currentRider.id ||
-              (currentRider.email && map[k]?.riderEmail === currentRider.email)
-            ) {
-              if (map[k]?.id) deletedTripIds.push(map[k].id);
-              delete map[k];
-            }
-          });
-        }
-      }
-      localStorage.removeItem(ACTIVE_TRIP_KEY);
-    } else {
-      const tripId = trip.id || `trip_${Date.now()}`;
-      savedTripPayload = { ...trip, id: tripId, localSavedAt: Date.now() };
-      if (
-        trip.status === 'completed' ||
-        trip.status === 'no-driver-found' ||
-        trip.status === 'cancelled'
-      ) {
-        delete map[tripId];
-        if (trip.riderId) {
-          Object.keys(map).forEach((k) => {
-            if (
-              map[k]?.riderId === trip.riderId ||
-              (trip.riderEmail && map[k]?.riderEmail === trip.riderEmail)
-            ) {
-              delete map[k];
-            }
-          });
-        }
-        localStorage.removeItem(ACTIVE_TRIP_KEY);
-      } else {
-        // Enforce strictly ONE active trip per rider account to prevent duplicate ghost rides:
-        if (trip.riderId) {
-          Object.keys(map).forEach((k) => {
-            if (
-              k !== tripId &&
-              (map[k]?.riderId === trip.riderId ||
-                (trip.riderEmail && map[k]?.riderEmail === trip.riderEmail))
-            ) {
-              delete map[k];
-            }
-          });
-        }
-        map[tripId] = savedTripPayload;
-        localStorage.setItem(ACTIVE_TRIP_KEY, JSON.stringify(savedTripPayload));
+  const next = trip && isOpenTrip(trip) && !isLocallyClosedTrip(tripId)
+    ? mergeTripSnapshot(map[tripId], trip)
+    : null;
+  if (next) {
+    let removedDuplicate = false;
+    for (const [id, existing] of Object.entries(map)) {
+      if (id !== tripId && (existing.riderId === next.riderId ||
+          (next.driverId && existing.driverId === next.driverId))) {
+        if (Date.parse(existing.createdAt) > Date.parse(next.createdAt)) return null;
+        delete map[id];
+        removedDuplicate = true;
       }
     }
-
-    localStorage.setItem(ACTIVE_TRIPS_MAP_KEY, JSON.stringify(map));
-  } catch (err) {
-    console.error('Error saving active trip in map', err);
+    const changed = !map[tripId] || JSON.stringify(map[tripId]) !== JSON.stringify(next);
+    if (!changed && !removedDuplicate) return map[tripId];
+    map[tripId] = next;
+  } else {
+    if (!map[tripId]) return null;
+    delete map[tripId];
   }
-
-  window.dispatchEvent(new CustomEvent('uber_trip_updated', { detail: savedTripPayload }));
-  if (syncRemote) {
-    try {
-      if (savedTripPayload) {
-        syncRemoteActiveTrip(savedTripPayload);
-      } else if (deletedTripIds.length > 0) {
-        deletedTripIds.forEach((id) => deleteRemoteActiveTrip(id));
-      } else if (targetEntityId) {
-        deleteRemoteActiveTrip(targetEntityId);
-      }
-    } catch (_) {}
-  }
+  localStorage.setItem(ACTIVE_TRIPS_MAP_KEY, JSON.stringify(map));
+  window.dispatchEvent(new Event('uber_trip_updated'));
+  return next;
 }
 
 // --- Ride History APIs ---
@@ -652,6 +528,7 @@ export function addRideToHistory(tripRecord) {
     if (existing) {
       return existing;
     }
+    const endedAt = new Date(tripRecord.endedAt || tripRecord.completedAt || Date.now());
     const entry = {
       id: recordId,
       riderId: tripRecord.riderId || getCurrentRider()?.id,
@@ -663,13 +540,13 @@ export function addRideToHistory(tripRecord) {
       tierName: tripRecord.tierName || 'Uber Go',
       sourceName: tripRecord.source?.name || tripRecord.pickup?.name || 'Pickup Location',
       destinationName: tripRecord.destination?.name || tripRecord.dropoff?.name || 'Dropoff Location',
-      fare: tripRecord.fare || 150,
-      date: new Date().toLocaleDateString('en-IN', {
+      fare: tripRecord.fare ?? 150,
+      date: endedAt.toLocaleDateString('en-IN', {
         day: 'numeric',
         month: 'short',
         year: 'numeric'
       }),
-      time: new Date().toLocaleTimeString('en-IN', {
+      time: endedAt.toLocaleTimeString('en-IN', {
         hour: '2-digit',
         minute: '2-digit'
       }),
@@ -680,81 +557,8 @@ export function addRideToHistory(tripRecord) {
     localStorage.setItem(RIDE_HISTORY_KEY, JSON.stringify(history));
     window.dispatchEvent(new Event('uber_history_updated'));
 
-    // Automatically credit driver earnings & trip count upon completion
-    if (entry.driverId && entry.status === 'Completed') {
-      creditDriverEarnings(entry.driverId, entry.fare);
-    }
-
     return entry;
   } catch (err) {
     console.error('Failed to save ride to history:', err);
   }
-}
-
-// --- Driver Earnings & Trip Completion Tracking ---
-
-export const DRIVER_EARNINGS_OVERRIDE_KEY = 'uber_driver_earnings_overrides';
-
-export function getDriverEarningsOverrides() {
-  try {
-    const raw = localStorage.getItem(DRIVER_EARNINGS_OVERRIDE_KEY);
-    return raw ? JSON.parse(raw) : {};
-  } catch {
-    return {};
-  }
-}
-
-export function getDriverCompletedEarnings(driverId) {
-  try {
-    const overrides = getDriverEarningsOverrides();
-    const ov = overrides[driverId] || { addedEarnings: 0, addedTrips: 0 };
-
-    // Also scan completed rides in ride history for this driver
-    const data = localStorage.getItem(RIDE_HISTORY_KEY);
-    let historyEarn = 0;
-    let historyTrips = 0;
-    if (data) {
-      const history = JSON.parse(data);
-      if (Array.isArray(history)) {
-        history.forEach((trip) => {
-          const matchDriver =
-            trip.driverId === driverId ||
-            (driverId === 'driver_104' && trip.driverName && trip.driverName.toLowerCase().includes('priya'));
-          if (matchDriver && (trip.status === 'Completed' || trip.status === 'completed')) {
-            historyEarn += Number(trip.fare) || 0;
-            historyTrips += 1;
-          }
-        });
-      }
-    }
-
-    // Use max of override or ride history
-    return {
-      addedEarnings: Math.max(ov.addedEarnings || 0, historyEarn),
-      addedTrips: Math.max(ov.addedTrips || 0, historyTrips)
-    };
-  } catch {
-    return { addedEarnings: 0, addedTrips: 0 };
-  }
-}
-
-export function creditDriverEarnings(driverId, fare) {
-  if (!driverId) return;
-  const fareNum = Number(fare) || 0;
-  try {
-    const overrides = getDriverEarningsOverrides();
-    const prev = overrides[driverId] || { addedEarnings: 0, addedTrips: 0 };
-    overrides[driverId] = {
-      addedEarnings: prev.addedEarnings + fareNum,
-      addedTrips: prev.addedTrips + 1,
-      lastTripAt: Date.now()
-    };
-    localStorage.setItem(DRIVER_EARNINGS_OVERRIDE_KEY, JSON.stringify(overrides));
-  } catch (_) {}
-
-  window.dispatchEvent(
-    new CustomEvent('uber_driver_earnings_updated', {
-      detail: { driverId, fare: fareNum }
-    })
-  );
 }

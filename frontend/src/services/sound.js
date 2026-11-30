@@ -2,7 +2,7 @@
 
 let audioCtx = null;
 
-function getAudioContext() {
+export function getAudioContext() {
   if (typeof window === 'undefined') return null;
   try {
     const AudioCtxClass = window.AudioContext || window.webkitAudioContext;

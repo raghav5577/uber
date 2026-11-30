@@ -16,6 +16,8 @@ router.patch('/riders/:id', jsonParser, ctrl.updateRider);
 
 // Cross-Device Active Trips Persistence
 router.get('/active-trips', ctrl.getAllActiveTrips);
+router.get('/active-trips/:id', ctrl.getActiveTripById);
+router.post('/active-trips/:id/settle', jsonParser, ctrl.settleActiveTrip);
 router.post('/active-trips', jsonParser, ctrl.saveActiveTrip);
 router.patch('/active-trips/:id', jsonParser, ctrl.updateActiveTrip);
 router.delete('/active-trips/:id', ctrl.clearActiveTrip);
