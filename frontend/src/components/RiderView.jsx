@@ -50,6 +50,7 @@ import { searchLocations, searchLocalLocations, reverseGeocode } from '../servic
 import { saveActiveTrip, getActiveTrip, getRideHistory, addRideToHistory } from '../services/auth';
 import {
   getFareEstimate,
+  getFleetTime,
   createRideWebSocket,
   syncRemoteActiveTrip,
   updateRemoteActiveTrip,
@@ -58,7 +59,7 @@ import {
   settleRemoteTrip,
   invalidateTripSnapshot
 } from '../services/api';
-import { isOpenTrip, matchesRider } from '../services/tripState';
+import { getTripRouteStep, isOpenTrip, matchesRider, retainTripRoute, TRIP_ROUTE_STEP_MS } from '../services/tripState';
 import { playRideStartedChime, playOfferAlertChime } from '../services/sound';
 import ActiveCallModal from './ActiveCallModal';
 import { useTripCall } from '../services/useTripCall';
@@ -1156,7 +1157,8 @@ export default function RiderView({
     let isMounted = true;
     const fetchRoute = async () => {
       const roadCoords = await fetchOsrmRoadRoute(pickup, dropoff);
-      if (isMounted) {
+      const liveTrip = currentRideRef.current;
+      if (isMounted && (liveTrip?.status !== 'in_progress' || !liveTrip.routeCoordinates?.length)) {
         if (roadCoords && roadCoords.length > 2) {
           setRouteCoordinates(roadCoords);
         } else {
@@ -1525,27 +1527,17 @@ export default function RiderView({
     currentRideRef.current = isNewRide ? rideState : { ...prev, ...rideState };
     setCurrentRide(currentRideRef.current);
 
-    if (rideState.routeCoordinates && Array.isArray(rideState.routeCoordinates) && rideState.routeCoordinates.length > 0) {
-      setRouteCoordinates(rideState.routeCoordinates);
-    }
+    setRouteCoordinates((previous) => retainTripRoute(previous, rideState.routeCoordinates));
 
-    if (rideState.routeIndex !== undefined) {
-      setRouteIndex(rideState.routeIndex);
-    }
-    if (rideState.routeProgress !== undefined) {
-      setRouteProgress(rideState.routeProgress);
-    }
-    if (rideState.remainingMinutes !== undefined) {
-      setRemainingMinutes(rideState.remainingMinutes);
-    }
-    if (rideState.remainingDistanceKm !== undefined) {
-      setRemainingDistanceKm(rideState.remainingDistanceKm);
-    }
-    if (rideState.carPosition) {
-      setCarPosition(rideState.carPosition);
-    }
-    if (rideState.carBearing !== undefined) {
-      setCarBearing(rideState.carBearing);
+    // While the ride is moving, polling supplies trip status and the route,
+    // while this view's animation owns the current position and progress.
+    if (isNewRide || prev.status !== 'in_progress' || rideState.status !== 'in_progress') {
+      if (rideState.routeIndex !== undefined) setRouteIndex(rideState.routeIndex);
+      if (rideState.routeProgress !== undefined) setRouteProgress(rideState.routeProgress);
+      if (rideState.remainingMinutes !== undefined) setRemainingMinutes(rideState.remainingMinutes);
+      if (rideState.remainingDistanceKm !== undefined) setRemainingDistanceKm(rideState.remainingDistanceKm);
+      if (rideState.carPosition) setCarPosition(rideState.carPosition);
+      if (rideState.carBearing !== undefined) setCarBearing(rideState.carBearing);
     }
 
     if (rideState.destination || rideState.dropoff) {
@@ -1979,7 +1971,8 @@ export default function RiderView({
     }
 
     // Determine route waypoints along authentic road network
-    let points = routeCoordinates;
+    const sharedRoute = currentRide?.routeCoordinates;
+    let points = sharedRoute?.length > 1 ? sharedRoute : routeCoordinates;
     if (!points || points.length === 0) {
       const dest = dropoff || currentRide?.destination || currentRide?.dropoff || LOCATIONS[1];
       const start = pickup || currentRide?.source || currentRide?.pickup || LOCATIONS[0];
@@ -1999,13 +1992,6 @@ export default function RiderView({
     const totalPoints = points.length;
     if (totalPoints < 2) return;
 
-    // Immediately place car at current route point if position not yet initialized
-    const initialIndex = Math.min(routeIndex, totalPoints - 1);
-    const [cLat, cLng] = points[initialIndex];
-    const [nLat, nLng] = points[initialIndex + 1] || points[initialIndex];
-    setCarPosition({ lat: cLat, lng: cLng });
-    setCarBearing(calculateBearing(cLat, cLng, nLat, nLng));
-
     const totalDist =
       fareData?.distanceKm ||
       (pickup && (dropoff || currentRide?.destination)
@@ -2018,78 +2004,69 @@ export default function RiderView({
     }
 
     const tripId = currentRide?.id;
+    const trackingStartedAt = localDemo ? null : currentRide?.trackingStartedAt;
+    const sharedStep = () => getTripRouteStep(trackingStartedAt, getFleetTime());
+    const openingStep = sharedStep();
+    let currentIndex = Math.min(openingStep ?? routeIndex, totalPoints - 1);
+
+    const showStep = (index) => {
+      const [lat, lng] = points[index];
+      const [nextLat, nextLng] = points[index + 1] || points[index];
+      const bearing = calculateBearing(lat, lng, nextLat, nextLng);
+      const progress = Math.min(99, Math.round((index / (totalPoints - 1)) * 100));
+      const fractionRemaining = 1 - index / (totalPoints - 1);
+      const remDist = +(fractionRemaining * totalDist).toFixed(2);
+      const remMin = Math.max(1, Math.round(fractionRemaining * totalEta));
+      const speed = Math.floor(42 + Math.sin(index * 0.5) * 6 + Math.random() * 4);
+
+      setRouteIndex(index);
+      setCarPosition({ lat, lng });
+      if (!isNaN(bearing)) setCarBearing(bearing);
+      setRouteProgress(progress);
+      setRemainingDistanceKm(remDist);
+      setRemainingMinutes(remMin);
+      setLiveSpeedKmh(speed);
+
+      const targetRiderId = activeRiderRef.current?.id || currentRideRef.current?.riderId;
+      const currentSnap = targetRiderId ? getActiveTrip(targetRiderId) : null;
+      if (!localDemo && currentSnap?.id === tripId && currentSnap.status === 'in_progress') {
+        saveActiveTrip({
+          ...currentSnap,
+          routeIndex: index,
+          routeProgress: progress,
+          remainingDistanceKm: remDist,
+          remainingMinutes: remMin,
+          liveSpeedKmh: speed,
+          carPosition: { lat, lng },
+          carBearing: isNaN(bearing) ? 0 : bearing,
+          lastUpdated: Date.now()
+        });
+      }
+    };
+
+    showStep(currentIndex);
     tripIntervalRef.current = setInterval(() => {
-      if (isFastForwardingRef.current) return;
+      if (isFastForwardingRef.current || currentRideRef.current?.id !== tripId ||
+          currentRideRef.current.status !== 'in_progress') return;
 
-      setRouteIndex((prevIdx) => {
-        const nextIdx = prevIdx + 1;
+      const nextIndex = sharedStep() ?? currentIndex + 1;
+      if (nextIndex <= currentIndex) return;
+      currentIndex = nextIndex;
+      if (currentIndex < totalPoints) {
+        showStep(currentIndex);
+        return;
+      }
 
-        if (nextIdx < totalPoints) {
-          const [curL, curG] = points[nextIdx];
-          const [fwdL, fwdG] = points[nextIdx + 1] || points[nextIdx];
-          const bearing = calculateBearing(curL, curG, fwdL, fwdG);
-
-          setCarPosition({ lat: curL, lng: curG });
-          if (!isNaN(bearing)) {
-            setCarBearing(bearing);
-          }
-
-          const progress = Math.min(99, Math.round((nextIdx / (totalPoints - 1)) * 100));
-          setRouteProgress(progress);
-
-          const fractionRemaining = Math.max(0, 1 - nextIdx / (totalPoints - 1));
-          const remDist = +(fractionRemaining * totalDist).toFixed(2);
-          const remMin = Math.max(1, Math.round(fractionRemaining * totalEta));
-          setRemainingDistanceKm(remDist);
-          setRemainingMinutes(remMin);
-
-          // Realistic road speed variation (38-52 km/h)
-          const speed = Math.floor(42 + Math.sin(nextIdx * 0.5) * 6 + Math.random() * 4);
-          setLiveSpeedKmh(speed);
-
-          // Continuously sync to activeTrip locally so leaving the page preserves progress without flooding remote API
-          const targetRiderId = activeRiderRef.current?.id || currentRideRef.current?.riderId;
-          const currentSnap = targetRiderId ? getActiveTrip(targetRiderId) : null;
-          if (!localDemo && currentSnap?.id === tripId && currentSnap.status === 'in_progress') {
-            saveActiveTrip(
-              {
-                ...currentSnap,
-                status: 'in_progress',
-                routeIndex: nextIdx,
-                routeProgress: progress,
-                remainingDistanceKm: remDist,
-                remainingMinutes: remMin,
-                liveSpeedKmh: speed,
-                carPosition: { lat: curL, lng: curG },
-                carBearing: isNaN(bearing) ? 0 : bearing,
-                lastUpdated: Date.now()
-              }
-            );
-          }
-
-          return nextIdx;
-        } else {
-          // Reached destination
-          if (tripIntervalRef.current) {
-            clearInterval(tripIntervalRef.current);
-            tripIntervalRef.current = null;
-          }
-
-          const lastPt = points[totalPoints - 1];
-          setCarPosition({ lat: lastPt[0], lng: lastPt[1] });
-          setRouteProgress(100);
-          setRemainingDistanceKm(0);
-          setRemainingMinutes(0);
-          setLiveSpeedKmh(0);
-
-          setTimeout(() => {
-            completeCurrentTrip(tripId);
-          }, 0);
-
-          return nextIdx;
-        }
-      });
-    }, 1200);
+      clearInterval(tripIntervalRef.current);
+      tripIntervalRef.current = null;
+      const [lat, lng] = points[totalPoints - 1];
+      setCarPosition({ lat, lng });
+      setRouteProgress(100);
+      setRemainingDistanceKm(0);
+      setRemainingMinutes(0);
+      setLiveSpeedKmh(0);
+      completeCurrentTrip(tripId);
+    }, openingStep === null ? TRIP_ROUTE_STEP_MS : 250);
 
     return () => {
       if (tripIntervalRef.current) {
@@ -2105,6 +2082,7 @@ export default function RiderView({
     dropoff,
     fareData,
     currentRide?.id,
+    currentRide?.trackingStartedAt,
     localDemo,
     completeCurrentTrip
   ]);

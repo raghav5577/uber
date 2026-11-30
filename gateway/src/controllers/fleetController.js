@@ -355,6 +355,7 @@ const tripSelect = `SELECT
         t.call_state AS "callState",
         t.created_at AS "createdAt",
         t.updated_at AS "updatedAt",
+        t.tracking_started_at AS "trackingStartedAt",
         t.ended_at AS "endedAt",
         t.rider_settled_at AS "riderSettledAt",
         t.rider_payment AS "riderPayment",
@@ -395,7 +396,7 @@ exports.getAllActiveTrips = async (_req, res, next) => {
     const { rows } = await pool.query(
       `${tripSelect} WHERE trip_is_open(t.status) ORDER BY t.created_at DESC, t.id DESC`
     );
-    res.json({ trips: rows });
+    res.json({ trips: rows, serverTime: Date.now() });
   } catch (err) {
     next(err);
   }
@@ -406,7 +407,7 @@ exports.getActiveTripById = async (req, res, next) => {
     res.set('Cache-Control', 'no-store');
     const trip = await readTrip(req.params.id);
     if (!trip) throw new AppError(404, 'Trip not found');
-    res.json({ trip });
+    res.json({ trip, serverTime: Date.now() });
   } catch (err) {
     next(err);
   }

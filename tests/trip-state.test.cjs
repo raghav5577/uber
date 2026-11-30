@@ -204,3 +204,37 @@ test('each trip participant sees only their unread incoming messages and duplica
   assert.equal(state.getUnreadTripMessageCount(thread, null, { ...driver, rideId: 'different' }), 0);
   assert.equal(state.getUnreadTripMessageCount(thread, null, { ...driver, peerId: 'stranger' }), 0);
 });
+
+test('polling the same route preserves the animation dependency', () => {
+  const { retainTripRoute } = browser();
+  const route = [[28.45, 77.58], [28.46, 77.57]];
+  const snapshot = JSON.parse(JSON.stringify(route));
+  assert.equal(retainTripRoute(route, snapshot), route);
+  assert.equal(retainTripRoute(route, []), route);
+  snapshot[1][0] = 28.47;
+  assert.equal(retainTripRoute(route, snapshot), snapshot);
+});
+
+test('a second device joining mid-trip uses the same waypoint as the first', async () => {
+  const trackingStartedAt = '2026-11-30T04:00:00.000Z';
+  const start = Date.parse(trackingStartedAt);
+  let serverTime = start;
+  const response = async () => Response.json({
+    trips: [{ id: 'shared-trip', status: 'in_progress', trackingStartedAt }],
+    serverTime
+  });
+  const laptop = browser(response);
+  const phone = browser(response);
+
+  const [first] = await laptop.fetchRemoteActiveTrips();
+  assert.equal(laptop.getTripRouteStep(first.trackingStartedAt, laptop.getFleetTime()), 0);
+  serverTime += 8 * laptop.TRIP_ROUTE_STEP_MS + 100;
+  const [[existing], [joined]] = await Promise.all([
+    laptop.fetchRemoteActiveTrips(), phone.fetchRemoteActiveTrips()
+  ]);
+  const onLaptop = laptop.getTripRouteStep(existing.trackingStartedAt, laptop.getFleetTime());
+  const onPhone = phone.getTripRouteStep(joined.trackingStartedAt, phone.getFleetTime());
+  assert.equal(onLaptop, 8);
+  assert.equal(onPhone, onLaptop);
+  assert.equal(phone.getTripRouteStep(null, phone.getFleetTime()), null);
+});
