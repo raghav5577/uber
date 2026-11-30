@@ -179,7 +179,14 @@ test('trip lifecycle on PostgreSQL through gateway and ride-service', async (t) 
   assert.equal((await change(trip.id, 'completed', winner)).status, 409);
   assert.equal((await change(trip.id, 'arrived', winner)).status, 200);
   assert.equal((await change(trip.id, 'in_progress', winner, '0000')).status, 409);
-  assert.equal((await change(trip.id, 'in_progress', winner, '4217')).status, 200);
+  const started = await change(trip.id, 'in_progress', winner, '4217');
+  assert.equal(started.status, 200);
+  const trackingStartedAt = started.body.trip.trackingStartedAt;
+  assert.ok(Number.isFinite(Date.parse(trackingStartedAt)));
+  const snapshot = (await open()).body;
+  assert.equal(snapshot.trips.find((row) => row.id === trip.id).trackingStartedAt, trackingStartedAt);
+  assert.ok(snapshot.serverTime >= Date.parse(trackingStartedAt));
+  assert.equal((await change(trip.id, 'in_progress', winner, '4217')).body.trip.trackingStartedAt, trackingStartedAt);
   const ringing = {
     rideId: trip.id, callId: 'first-call', status: 'ringing', startedAt: 100,
     callerRole: 'rider', callerId: 'r1', targetRole: 'driver', targetId: winner
@@ -187,6 +194,7 @@ test('trip lifecycle on PostgreSQL through gateway and ride-service', async (t) 
   const call = (event) => http('/active-trips/' + trip.id + '/call', 'POST', event);
   assert.equal((await call({ ...ringing, targetId: loser })).status, 409);
   assert.deepEqual((await call(ringing)).body.callState, ringing);
+  assert.equal((await get(trip.id)).body.trip.trackingStartedAt, trackingStartedAt);
   assert.ok(events.some((event) => event.channel === 'user:' + winner &&
     event.type === 'TRIP_CALL_STATE' && event.data.callState.callId === ringing.callId));
   assert.ok(events.some((event) => event.channel === 'user:r1' &&

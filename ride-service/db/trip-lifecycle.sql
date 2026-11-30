@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS active_trips (
 );
 
 ALTER TABLE active_trips ADD COLUMN IF NOT EXISTS ended_at TIMESTAMPTZ;
+ALTER TABLE active_trips ADD COLUMN IF NOT EXISTS tracking_started_at TIMESTAMPTZ;
 ALTER TABLE active_trips ADD COLUMN IF NOT EXISTS rider_settled_at TIMESTAMPTZ;
 ALTER TABLE active_trips ADD COLUMN IF NOT EXISTS driver_settled_at TIMESTAMPTZ;
 ALTER TABLE active_trips ADD COLUMN IF NOT EXISTS lifecycle_note TEXT;
@@ -175,6 +176,10 @@ BEGIN
 END;
 $$;
 
+-- Trips already underway have no saved animation clock from the old clients.
+UPDATE active_trips SET tracking_started_at = statement_timestamp()
+WHERE status = 'in_progress' AND tracking_started_at IS NULL;
+
 CREATE OR REPLACE FUNCTION guard_trip_lifecycle() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
   IF TG_OP = 'DELETE' THEN
@@ -221,6 +226,9 @@ BEGIN
     END IF;
     IF NEW.pin IS DISTINCT FROM OLD.pin OR NEW.otp IS DISTINCT FROM OLD.otp THEN
       RAISE EXCEPTION 'Trip PIN is immutable' USING ERRCODE = '23514';
+    END IF;
+    IF OLD.status <> 'in_progress' AND NEW.status = 'in_progress' THEN
+      NEW.tracking_started_at := statement_timestamp();
     END IF;
     IF trip_is_open(OLD.status) AND NOT trip_is_open(NEW.status) THEN
       NEW.ended_at := now();

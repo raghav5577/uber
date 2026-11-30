@@ -248,6 +248,12 @@ export async function updateDbDriver(driverId, updateFields) {
   }
 }
 
+let fleetClock;
+
+export function getFleetTime() {
+  return fleetClock ? fleetClock.time + performance.now() - fleetClock.observedAt : Date.now();
+}
+
 async function fleetTripRequest(path = '', options = {}) {
   try {
     const res = await fetch(`${API_BASE}/fleet/active-trips${path}`, {
@@ -257,6 +263,9 @@ async function fleetTripRequest(path = '', options = {}) {
       ...(options.body ? { headers: { 'Content-Type': 'application/json' } } : {})
     });
     const data = await res.json();
+    if (res.ok && Number.isFinite(data?.serverTime) && (!fleetClock || data.serverTime >= fleetClock.time)) {
+      fleetClock = { time: data.serverTime, observedAt: performance.now() };
+    }
     return res.ok ? data : { error: data.error, status: res.status };
   } catch {
     return null;

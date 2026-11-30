@@ -19,3 +19,18 @@ export function mergeTripSnapshot(previous, incoming) {
        Date.parse(incoming.updatedAt) < Date.parse(previous.updatedAt)))) return previous;
   return { ...previous, ...incoming };
 }
+
+export function retainTripRoute(previous, incoming) {
+  if (!Array.isArray(incoming) || !incoming.length) return previous;
+  if (previous.length === incoming.length && previous.every(([lat, lng], index) => (
+    lat === incoming[index]?.[0] && lng === incoming[index]?.[1]
+  ))) return previous;
+  return incoming;
+}
+
+export const TRIP_ROUTE_STEP_MS = 1200;
+
+export function getTripRouteStep(trackingStartedAt, serverTime) {
+  const start = Date.parse(trackingStartedAt);
+  return Number.isFinite(start) ? Math.max(0, Math.floor((serverTime - start) / TRIP_ROUTE_STEP_MS)) : null;
+}
