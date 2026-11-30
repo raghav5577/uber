@@ -41,9 +41,12 @@ services:
       RIDE_SERVICE_URL: http://ride-service:3001
       LOCATION_SERVICE_URL: http://location-service:3003
     depends_on:
-      - ride-service
-      - location-service
-      - redis
+      ride-service:
+        condition: service_healthy
+      location-service:
+        condition: service_started
+      redis:
+        condition: service_started
 
   ride-service:
     build: ./ride-service
@@ -56,6 +59,11 @@ services:
       RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
       MATCHING_SERVICE_URL: http://matching-service:3002
       LOCATION_SERVICE_URL: http://location-service:3003
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/health').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
     depends_on:
       redis:
         condition: service_healthy

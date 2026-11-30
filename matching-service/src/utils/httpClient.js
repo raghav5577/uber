@@ -17,7 +17,9 @@ async function request(url, method = 'GET', body) {
   const res = await fetch(url, options);
 
   if (!res.ok) {
-    throw new Error(`Internal call failed: ${method} ${url} -> ${res.status}`);
+    const error = new Error(`Internal call failed: ${method} ${url} -> ${res.status}`);
+    error.status = res.status;
+    throw error;
   }
 
   return res.json();

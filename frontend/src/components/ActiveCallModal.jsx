@@ -1,14 +1,13 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { Phone, PhoneOff, Mic, MicOff, Volume2, VolumeX, Shield, Radio } from 'lucide-react';
 import { acceptVoiceCall, endVoiceCall } from '../services/tripComms';
+import { getAudioContext } from '../services/sound';
 
-export default function ActiveCallModal({ callState, currentRole = 'rider', onClose }) {
+export default function ActiveCallModal({ callState, currentRole = 'rider' }) {
   const [isMuted, setIsMuted] = useState(false);
   const [isSpeaker, setIsSpeaker] = useState(true);
   const [seconds, setSeconds] = useState(0);
-  const audioContextRef = useRef(null);
-  const ringOscillatorRef = useRef(null);
 
   const isIncoming = callState && callState.callerRole !== currentRole;
   const isConnected = callState && callState.status === 'connected';
@@ -30,45 +29,37 @@ export default function ActiveCallModal({ callState, currentRole = 'rider', onCl
 
   // Web Audio Ringing Tone Synthesizer
   useEffect(() => {
-    let ringInterval = null;
-    if (callState && callState.status === 'ringing') {
-      try {
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        if (AudioCtx) {
-          const ctx = new AudioCtx();
-          audioContextRef.current = ctx;
-
-          const playRingTone = () => {
-            if (ctx.state === 'suspended') {
-              ctx.resume().catch(() => {});
-            }
-            const osc = ctx.createOscillator();
-            const gain = ctx.createGain();
-            osc.type = 'sine';
-            osc.frequency.setValueAtTime(440, ctx.currentTime);
-            gain.gain.setValueAtTime(0.08, ctx.currentTime);
-            gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 1.2);
-            osc.connect(gain);
-            gain.connect(ctx.destination);
-            osc.start();
-            osc.stop(ctx.currentTime + 1.2);
-          };
-
-          playRingTone();
-          ringInterval = setInterval(playRingTone, 2500);
-        }
-      } catch (_) {}
-    }
-
-    return () => {
-      if (ringInterval) clearInterval(ringInterval);
-      if (audioContextRef.current) {
-        try {
-          audioContextRef.current.close().catch(() => {});
-        } catch (_) {}
-      }
+    if (callState?.status !== 'ringing') return;
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    let oscillator;
+    const playRingTone = () => {
+      if (ctx.state !== 'running' || oscillator) return;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      oscillator = osc;
+      osc.frequency.setValueAtTime(440, ctx.currentTime);
+      gain.gain.setValueAtTime(0.08, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 1.2);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.onended = () => {
+        oscillator = null;
+        osc.disconnect();
+        gain.disconnect();
+      };
+      osc.start();
+      osc.stop(ctx.currentTime + 1.2);
     };
-  }, [callState?.status]);
+    playRingTone();
+    const ringInterval = setInterval(playRingTone, 2500);
+    ctx.addEventListener('statechange', playRingTone);
+    return () => {
+      clearInterval(ringInterval);
+      ctx.removeEventListener('statechange', playRingTone);
+      oscillator?.stop();
+    };
+  }, [callState?.status, callState?.callId]);
 
   if (!callState || callState.status === 'ended') {
     return null;
@@ -82,17 +73,15 @@ export default function ActiveCallModal({ callState, currentRole = 'rider', onCl
 
   const handleAccept = () => {
     acceptVoiceCall({
-      rideId: callState.rideId,
-      targetId: callState.callerId
+      rideId: callState.rideId
     });
   };
 
   const handleEnd = () => {
     endVoiceCall({
       rideId: callState.rideId,
-      targetId: callState.callerRole === currentRole ? callState.targetId : callState.callerId
+      reason: isIncoming && !isConnected ? 'declined' : 'completed'
     });
-    onClose?.();
   };
 
   const displayName = isIncoming
@@ -132,7 +121,7 @@ export default function ActiveCallModal({ callState, currentRole = 'rider', onCl
                 Connected • {formatTime(seconds)}
               </span>
             ) : isIncoming ? (
-              <span className="text-amber-400 font-medium animate-pulse">Incoming Audio Call...</span>
+              <span className="text-amber-400 font-medium">Incoming Audio Call...</span>
             ) : (
               <span className="text-neutral-400 font-medium">Ringing driver...</span>
             )}
@@ -187,7 +176,7 @@ export default function ActiveCallModal({ callState, currentRole = 'rider', onCl
               <button
                 type="button"
                 onClick={handleAccept}
-                className="h-13 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-black font-extrabold text-sm transition flex items-center justify-center space-x-2 shadow-lg cursor-pointer animate-bounce"
+                className="h-13 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-black font-extrabold text-sm transition flex items-center justify-center space-x-2 shadow-lg cursor-pointer"
               >
                 <Phone className="w-5 h-5" />
                 <span>Answer</span>

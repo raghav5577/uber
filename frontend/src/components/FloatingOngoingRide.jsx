@@ -8,113 +8,52 @@ import {
   Radio,
   Clock
 } from 'lucide-react';
-import { getActiveTrip, saveActiveTrip, getCurrentRider } from '../services/auth';
+import { getCurrentRider, isLocallyClosedTrip } from '../services/auth';
 import { fetchRemoteActiveTrips } from '../services/api';
+import { isOpenTrip, matchesRider } from '../services/tripState';
 
 export default function FloatingOngoingRide() {
   const navigate = useNavigate();
   const location = useLocation();
   const [currentRider, setCurrentRider] = useState(() => getCurrentRider());
-  const [activeTrip, setActiveTrip] = useState(() => getActiveTrip(currentRider?.id));
+  const [activeTrip, setActiveTrip] = useState(null);
   const currentRiderRef = useRef(currentRider);
-  currentRiderRef.current = currentRider;
 
-  // Sync rider profile changes (login / switch account)
   useEffect(() => {
+    let mounted = true;
+    let sequence = 0;
+    const syncLocalTrip = () => {
+      setActiveTrip((trip) => isLocallyClosedTrip(trip?.id) ? null : trip);
+      refresh();
+    };
     const handleAuth = () => {
-      const r = getCurrentRider();
-      setCurrentRider(r);
-      setActiveTrip(getActiveTrip(r?.id));
+      const rider = getCurrentRider();
+      currentRiderRef.current = rider;
+      setCurrentRider(rider);
+      setActiveTrip(null);
+      refresh();
     };
+    const refresh = async () => {
+      const rider = currentRiderRef.current;
+      if (!rider) return;
+      const request = ++sequence;
+      const trips = await fetchRemoteActiveTrips();
+      if (!mounted || !trips || request !== sequence || currentRiderRef.current?.id !== rider.id) return;
+      setActiveTrip(trips.find((trip) => isOpenTrip(trip) && matchesRider(trip, rider) &&
+        !isLocallyClosedTrip(trip.id)) || null);
+    };
+
+    refresh();
+    const interval = setInterval(refresh, 1000);
     window.addEventListener('uber_auth_changed', handleAuth);
-    return () => window.removeEventListener('uber_auth_changed', handleAuth);
-  }, []);
-
-  // Real-time remote polling & local event sync across devices
-  useEffect(() => {
-    let isMounted = true;
-
-    const checkTripState = async () => {
-      const rider = currentRiderRef.current || getCurrentRider();
-      if (!rider) {
-        setActiveTrip(null);
-        return;
-      }
-
-      // 1. First check local storage
-      const localTrip = getActiveTrip(rider.id);
-      if (localTrip && isMounted) {
-        setActiveTrip(localTrip);
-      }
-
-      // 2. Fetch remote active trips from backend for cross-device synchronization
-      try {
-        const remoteTrips = await fetchRemoteActiveTrips();
-        if (!isMounted || !Array.isArray(remoteTrips) || fetchRemoteActiveTrips.lastOk === false) return;
-
-        const cleanPhone = (p) => (p || '').replace(/\D/g, '').slice(-10);
-        const myRemoteTrip = remoteTrips.find((t) => {
-          if (!t || ['completed', 'cancelled', 'no-driver-found'].includes(t.status)) return false;
-          if (rider.id && t.riderId === rider.id) return true;
-          if (rider.email && t.riderEmail && t.riderEmail.toLowerCase() === rider.email.toLowerCase()) return true;
-          if (rider.phone && t.riderPhone && cleanPhone(t.riderPhone) && cleanPhone(t.riderPhone) === cleanPhone(rider.phone)) return true;
-          return false;
-        });
-
-        if (myRemoteTrip) {
-          // Cache in local map for instant retrieval
-          const raw = localStorage.getItem('uber_active_trips_map');
-          const map = raw ? JSON.parse(raw) : {};
-          if (!map[myRemoteTrip.id] || map[myRemoteTrip.id].status !== myRemoteTrip.status) {
-            map[myRemoteTrip.id] = { ...(map[myRemoteTrip.id] || {}), ...myRemoteTrip, localSavedAt: Date.now() };
-            localStorage.setItem('uber_active_trips_map', JSON.stringify(map));
-            window.dispatchEvent(new CustomEvent('uber_trip_updated', { detail: myRemoteTrip }));
-          }
-          if (isMounted) setActiveTrip(myRemoteTrip);
-        } else {
-          // Remote backend has no active trip for this rider: cleanly clear local stale trip
-          const raw = localStorage.getItem('uber_active_trips_map');
-          if (raw) {
-            try {
-              const map = JSON.parse(raw);
-              let changed = false;
-              Object.keys(map).forEach((k) => {
-                if (
-                  map[k]?.riderId === rider.id ||
-                  (rider.email && map[k]?.riderEmail && map[k].riderEmail.toLowerCase() === rider.email.toLowerCase())
-                ) {
-                  delete map[k];
-                  changed = true;
-                }
-              });
-              if (changed) {
-                localStorage.setItem('uber_active_trips_map', JSON.stringify(map));
-              }
-            } catch (_) {}
-          }
-          localStorage.removeItem('uber_active_trip');
-          if (isMounted) setActiveTrip(null);
-        }
-      } catch (_) {}
-    };
-
-    checkTripState();
-    const interval = setInterval(checkTripState, 1000);
-
-    const handleLocalUpdate = (e) => {
-      if (e.detail) {
-        setActiveTrip(e.detail);
-      } else {
-        const r = currentRiderRef.current || getCurrentRider();
-        setActiveTrip(getActiveTrip(r?.id));
-      }
-    };
-
-    window.addEventListener('uber_trip_updated', handleLocalUpdate);
+    window.addEventListener('uber_trip_updated', syncLocalTrip);
+    window.addEventListener('uber_refresh_trips', refresh);
     return () => {
-      isMounted = false;
+      mounted = false;
       clearInterval(interval);
-      window.removeEventListener('uber_trip_updated', handleLocalUpdate);
+      window.removeEventListener('uber_auth_changed', handleAuth);
+      window.removeEventListener('uber_trip_updated', syncLocalTrip);
+      window.removeEventListener('uber_refresh_trips', refresh);
     };
   }, []);
 
@@ -124,12 +63,8 @@ export default function FloatingOngoingRide() {
     location.pathname.startsWith('/fleet');
   if (isDriverOrFleet) return null;
 
-  // Strict Rider Isolation: only render if user is logged in and active trip exists
-  if (!currentRider || !activeTrip) return null;
-
-  // Only render for active ride statuses
-  const ACTIVE_STATUSES = ['searching', 'requested', 'accepted', 'arrived', 'in_progress'];
-  if (!ACTIVE_STATUSES.includes(activeTrip.status)) return null;
+  if (!isOpenTrip(activeTrip) || !matchesRider(activeTrip, currentRider) ||
+      isLocallyClosedTrip(activeTrip.id)) return null;
 
   // If on /ride and full ride UI is already open, do not duplicate/overlap unless minimized
   const isRidePage = location.pathname === '/ride' || location.pathname === '/rider';

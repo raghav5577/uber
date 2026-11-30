@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { X, Send, User, Shield, MessageSquare, CheckCheck } from 'lucide-react';
-import { getChatHistory, sendChatMessage } from '../services/tripComms';
+import { isIncomingTripMessage, sendChatMessage } from '../services/tripComms';
+import { useTripMessages } from '../services/useTripMessages';
 
 export default function ActiveChatModal({
   rideId,
@@ -12,33 +13,17 @@ export default function ActiveChatModal({
   targetName,
   onClose
 }) {
-  const [messages, setMessages] = useState(() => getChatHistory(rideId));
+  const thread = useTripMessages(rideId);
+  const messages = thread.filter((message) => (
+    (message.senderId === currentUserId && message.targetId === targetId) ||
+    isIncomingTripMessage(message, { rideId, userId: currentUserId, peerId: targetId, role: currentRole })
+  ));
   const [inputText, setInputText] = useState('');
   const messagesEndRef = useRef(null);
 
-  const scrollToBottom = () => {
+  useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  };
-
-  useEffect(() => {
-    scrollToBottom();
-  }, [messages]);
-
-  // Listen for real-time messages (via WebSocket or cross-tab broadcast)
-  useEffect(() => {
-    const handleMessage = (e) => {
-      const msg = e.detail;
-      if (msg && msg.rideId === rideId) {
-        setMessages((prev) => {
-          if (prev.some((m) => m.id === msg.id)) return prev;
-          return [...prev, msg];
-        });
-      }
-    };
-
-    window.addEventListener('uber_chat_message', handleMessage);
-    return () => window.removeEventListener('uber_chat_message', handleMessage);
-  }, [rideId]);
+  }, [thread]);
 
   const handleSend = (e) => {
     e.preventDefault();
@@ -53,13 +38,7 @@ export default function ActiveChatModal({
       text: inputText.trim()
     });
 
-    if (newMsg) {
-      setMessages((prev) => {
-        if (prev.some((m) => m.id === newMsg.id)) return prev;
-        return [...prev, newMsg];
-      });
-      setInputText('');
-    }
+    if (newMsg) setInputText('');
   };
 
   return createPortal(
@@ -101,10 +80,10 @@ export default function ActiveChatModal({
             </div>
           ) : (
             messages.map((m) => {
-              const isMe = m.fromRole === currentRole;
+              const isMe = m.senderId === currentUserId;
               return (
                 <div
-                  key={m.id}
+                  key={m.senderId + ":" + m.id}
                   className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
                 >
                   <div

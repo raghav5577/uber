@@ -26,10 +26,10 @@ async function notify(userId, type, data = {}) {
     }
 }
 
-async function releaseDriverOffer(driverId) {
+async function releaseDriverOffer(driverId, rideId) {
     try {
         const client = getRedis();
-        await client.del(`driver:${driverId}:offer`);
+        await client.eval("if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0", 1, `driver:${driverId}:offer`, rideId);
     } catch (_) {}
 }
 

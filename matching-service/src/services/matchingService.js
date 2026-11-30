@@ -14,6 +14,11 @@ async function findAndOffer(rideId) {
     return { matched: false, reason: `ride is ${ride.status}` };
   }
 
+  if (ride.driverId) {
+    if (ride.offerExpired) return decline(rideId, ride.driverId, true);
+    return { matched: true, driverId: ride.driverId };
+  }
+
   const declined = await declinedDrivers.all(rideId);
   const { lat, lng } = ride.source;
 
@@ -34,7 +39,16 @@ async function findAndOffer(rideId) {
       if (!acquired) continue; // Driver is already evaluating another offer
 
       // 4. Assign driver to ride in PostgreSQL
-      await rideClient.assignDriver(rideId, driver.driverId);
+      try {
+        await rideClient.assignDriver(rideId, driver.driverId);
+      } catch (err) {
+        await offerLock.release(driver.driverId, rideId);
+        if (err.status !== 409) throw err;
+        const current = await rideClient.getRide(rideId);
+        if (current.status !== 'requested') return { matched: false, reason: `ride is ${current.status}` };
+        if (current.driverId) return { matched: true, driverId: current.driverId };
+        continue;
+      }
 
       // 5. Notify driver of new incoming offer
       const distance = driver.distanceinKM || driver.distanceKm || 0;
@@ -58,25 +72,35 @@ async function findAndOffer(rideId) {
   }
 
   // If all radii and candidates exhausted, mark no-driver-found
-  await rideClient.markNoDriverFound(rideId);
-  notify(ride.riderId, 'No drivers available', 'Sorry, no nearby drivers available right now.', { rideId });
+  try {
+    await rideClient.markNoDriverFound(rideId);
+  } catch (err) {
+    if (err.status === 409) return { matched: false, reason: 'offer-changed' };
+    throw err;
+  }
+  notify(ride.riderId, 'No drivers available', 'Sorry, no nearby drivers available right now.', { rideId }, 'NO_DRIVER_FOUND');
   return { matched: false, reason: 'no-driver-found' };
 }
 
 // Driver denied or timed out: record decline, free Redis lock, try next driver
-async function decline(rideId, driverId) {
+async function decline(rideId, driverId, expiredOnly = false) {
   await declinedDrivers.add(rideId, driverId);
-  await offerLock.release(driverId);
-  await rideClient.assignDriver(rideId, null);
+  try {
+    await rideClient.assignDriver(rideId, null, driverId, expiredOnly);
+  } catch (err) {
+    if (err.status === 409) return { matched: false, reason: 'offer-changed' };
+    throw err;
+  }
+  await offerLock.release(driverId, rideId);
   return findAndOffer(rideId);
 }
 
 // Auto-expires if driver didn't accept within 15 seconds
 async function expireOffer(rideId, driverId) {
   const ride = await rideClient.getRide(rideId);
-  if (ride.status === 'requested' && ride.driverId === driverId) {
+  if (ride.status === 'requested' && ride.driverId === driverId && ride.offerExpired) {
     console.log(`[matching-service] offer for ride ${rideId} to driver ${driverId} timed out`);
-    await decline(rideId, driverId);
+    await decline(rideId, driverId, true);
   }
 }
 

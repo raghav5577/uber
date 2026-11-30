@@ -1,7 +1,5 @@
 const { pool } = require('../config/db');
 
-// Helper to support both standalone queries and queries within transactions
-const run = (client) => client || pool;
 const first = (result) => result.rows[0] || null;
 
 async function getStatus(id) {
@@ -23,13 +21,7 @@ async function upsertStatus(id, status) {
   return first(result);
 }
 
-// Direct status update (used by transactions on ride completion or accept)
-async function setStatus(id, status, client) {
-  return run(client).query('UPDATE drivers SET status = $2 WHERE id = $1', [id, status]);
-}
-
 module.exports = {
   getStatus,
   upsertStatus,
-  setStatus,
 };

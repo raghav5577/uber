@@ -72,13 +72,23 @@ A distributed ride-hailing microservices backend simulating the core architectur
 ## Key Concurrency & Architectural Highlights
 1. **Zero-PM2 Container Scaling**: Horizontal scaling is managed cleanly at the Docker/container layer via `--scale gateway=N`. Docker's internal DNS automatically load balances traffic across replica IPs.
 2. **Atomic Driver Offer Locking**: `SET driver:<id>:offer <rideId> EX 15 NX` guarantees that two competing rides can never be offered to the same driver simultaneously.
-3. **Partial Unique Index (`one_open_ride_per_driver`)**: PostgreSQL constraint guarantees at the database level that no driver can hold more than one active trip.
+3. **Trip reservations** enforce one open trip per rider and per driver across fleet bookings and ride-service dispatch. Completion releases the reservation and records the driver credit in the same transaction.
 4. **Heartbeat Pruning**: Drivers who close their app or drop off the network are automatically purged from nearby searches within 30 seconds via Redis key expiration.
 5. **Real-World Turn-by-Turn Routing (OSRM)**: Calculates exact driving distance, route duration, and dynamic fares using OpenStreetMap road networks with zero third-party billing friction.
 
 ---
 
 ## Quick Start & Testing
+
+Ride-service applies the trip lifecycle migration at startup. For a manual installation, apply `db/schema.sql` and `ride-service/db/trip-lifecycle.sql` in one transaction. Deploy ride-service before starting the updated gateway and matching-service against the same database.
+
+The migration retains terminal trips and payment records. It closes superseded mirrors, duplicate reservations, and abandoned searches, then repairs driver availability. It keeps a single assigned trip when its age is the only evidence and leaves historical balances intact because the old counters lack per-trip credit records. Reconciled rows carry a `lifecycle_note`.
+
+With the frontend, gateway, and ride-service dependencies installed, set `TRIP_TEST_DATABASE_URL` to a disposable PostgreSQL database and run the regression suite:
+
+```powershell
+node --test tests/trip-lifecycle.test.cjs tests/trip-state.test.cjs
+```
 
 ### Option A: Running Full Stack in Docker (Recommended)
 ```powershell

@@ -2,9 +2,10 @@
 export const API_BASE = (
   typeof window !== 'undefined' && window.location.protocol === 'https:' && (!import.meta.env.VITE_API_URL || import.meta.env.VITE_API_URL.startsWith('http://'))
     ? `${window.location.origin}/api`
-    : (import.meta.env.VITE_API_URL || 'http://3-110-169-18.sslip.io')
+    : (import.meta.env.VITE_API_URL || (import.meta.env.DEV ? '/api' : 'http://3-110-169-18.sslip.io'))
 );
-export const WS_BASE = import.meta.env.VITE_WS_URL || 'ws://3-110-169-18.sslip.io/ws';
+export const WS_BASE = import.meta.env.VITE_WS_URL ||
+  (import.meta.env.DEV ? window.location.origin.replace(/^http/, 'ws') + '/ws' : 'ws://3-110-169-18.sslip.io/ws');
 
 export async function getAuthToken(role, userId) {
   const controller = new AbortController();
@@ -247,100 +248,104 @@ export async function updateDbDriver(driverId, updateFields) {
   }
 }
 
-// Cross-Device Active Trips Sync (Mobile Phone <-> Laptop)
-export async function fetchRemoteActiveTrips() {
+async function fleetTripRequest(path = '', options = {}) {
   try {
-    const res = await fetch(`${API_BASE}/fleet/active-trips?_t=${Date.now()}`, {
-      cache: 'no-store'
+    const res = await fetch(`${API_BASE}/fleet/active-trips${path}`, {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(7000),
+      ...options,
+      ...(options.body ? { headers: { 'Content-Type': 'application/json' } } : {})
     });
-    if (!res.ok) {
-      fetchRemoteActiveTrips.lastOk = false;
-      return [];
-    }
     const data = await res.json();
-    fetchRemoteActiveTrips.lastOk = true;
-    return data.trips || [];
+    return res.ok ? data : { error: data.error, status: res.status };
   } catch {
-    fetchRemoteActiveTrips.lastOk = false;
-    return [];
-  }
-}
-fetchRemoteActiveTrips.lastOk = true;
-
-export async function syncRemoteActiveTrip(trip) {
-  if (!trip?.id) return null;
-  try {
-    const res = await fetch(`${API_BASE}/fleet/active-trips`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      cache: 'no-store',
-      body: JSON.stringify(trip)
-    });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch (_) {
     return null;
   }
 }
 
-export async function updateRemoteActiveTrip(id, fields) {
-  if (!id) return null;
-  try {
-    const res = await fetch(`${API_BASE}/fleet/active-trips/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      cache: 'no-store',
-      body: JSON.stringify(fields)
-    });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch (_) {
-    return null;
-  }
+let snapshotRequest;
+let tripRevision = 0;
+
+export function invalidateTripSnapshot() {
+  tripRevision += 1;
+  window.dispatchEvent(new Event('uber_refresh_trips'));
 }
 
-export async function deleteRemoteActiveTrip(id) {
-  if (!id) return null;
-  try {
-    const res = await fetch(`${API_BASE}/fleet/active-trips/${id}`, {
-      method: 'DELETE',
-      cache: 'no-store'
+// Concurrent components share one snapshot. Mutations invalidate outstanding reads.
+export function fetchRemoteActiveTrips() {
+  if (snapshotRequest?.revision === tripRevision) return snapshotRequest.promise;
+  const revision = tripRevision;
+  const promise = fleetTripRequest()
+    .then((data) => revision === tripRevision && Array.isArray(data?.trips) ? data.trips : null)
+    .finally(() => {
+      if (snapshotRequest?.revision === revision) snapshotRequest = null;
     });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch (_) {
-    return null;
-  }
+  snapshotRequest = { revision, promise };
+  return promise;
 }
 
-export async function setRemoteTripCall(tripId, callState) {
-  if (!tripId) return null;
-  try {
-    const res = await fetch(`${API_BASE}/fleet/active-trips/${tripId}/call`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      cache: 'no-store',
-      body: JSON.stringify(callState)
+const tripPath = (id) => `/${encodeURIComponent(id)}`;
+
+const tripReads = new Map();
+
+export function fetchRemoteTrip(id) {
+  const pending = tripReads.get(id);
+  if (pending?.revision === tripRevision) return pending.promise;
+  const revision = tripRevision;
+  const promise = fleetTripRequest(tripPath(id))
+    .then((result) => {
+      if (revision !== tripRevision) return undefined;
+      return result?.status === 404 ? null : result?.trip;
+    })
+    .finally(() => {
+      if (tripReads.get(id)?.revision === revision) tripReads.delete(id);
     });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch (_) {
-    return null;
-  }
+  tripReads.set(id, { revision, promise });
+  return promise;
 }
 
-export async function endRemoteTripCall(tripId) {
-  if (!tripId) return null;
-  try {
-    const res = await fetch(`${API_BASE}/fleet/active-trips/${tripId}/call`, {
-      method: 'DELETE',
-      cache: 'no-store'
-    });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch (_) {
-    return null;
+async function mutateTrip(path, method, body) {
+  const result = await fleetTripRequest(path, {
+    method,
+    ...(body ? { body: JSON.stringify(body) } : {})
+  });
+  if (result?.trip || result?.status === 409) invalidateTripSnapshot();
+  return result;
+}
+
+export function syncRemoteActiveTrip(trip) {
+  return mutateTrip('', 'POST', trip);
+}
+
+export function updateRemoteActiveTrip(id, fields) {
+  return mutateTrip(tripPath(id), 'PATCH', fields);
+}
+
+export async function completeFleetTrip({ id, driverId }) {
+  const result = await updateRemoteActiveTrip(id, { status: 'completed', driverId });
+  const confirmed = (trip) => trip?.id === id && trip.status === 'completed' && trip.driverId === driverId;
+  if (confirmed(result?.trip)) return result.trip;
+
+  // A request can commit before its response is lost. Check the exact trip
+  // rather than treating its disappearance from the active list as success.
+  const persisted = (await fleetTripRequest(tripPath(id)))?.trip;
+  if (confirmed(persisted)) {
+    invalidateTripSnapshot();
+    return persisted;
   }
+  throw new Error(result?.error || 'Could not confirm trip completion. Please try again.');
+}
+
+export function deleteRemoteActiveTrip(id) {
+  return mutateTrip(tripPath(id), 'DELETE');
+}
+
+export function settleRemoteTrip(id, role, participantId, payment) {
+  return mutateTrip(`${tripPath(id)}/settle`, 'POST', { role, participantId, payment });
+}
+
+export function setRemoteTripCall(tripId, callState) {
+  return fleetTripRequest(tripPath(tripId) + '/call', { method: 'POST', body: JSON.stringify(callState) });
 }
 
 export async function fetchDbRiders() {
@@ -367,22 +372,6 @@ export async function updateDbRider(riderId, updateFields) {
     return data.rider;
   } catch (err) {
     console.warn('[updateDbRider] Failed to update rider in database:', err.message);
-    return null;
-  }
-}
-
-export async function creditDriverTripEarnings(driverId, fare) {
-  try {
-    const res = await fetch(`${API_BASE}/fleet/drivers/${driverId}/credit-trip`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fare: Number(fare) || 0 })
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    return data.driver;
-  } catch (err) {
-    console.warn('[creditDriverTripEarnings] Failed to credit driver in db:', err.message);
     return null;
   }
 }

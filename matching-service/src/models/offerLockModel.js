@@ -10,8 +10,8 @@ async function acquire(driverId, rideId) {
   return res === 'OK';
 }
 
-async function release(driverId) {
-  return redis.del(key(driverId));
+async function release(driverId, rideId) {
+  return redis.eval("if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0", 1, key(driverId), rideId);
 }
 
 module.exports = {

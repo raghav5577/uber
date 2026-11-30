@@ -102,11 +102,6 @@ CREATE INDEX IF NOT EXISTS rides_rider_idx  ON rides (rider_id, created_at DESC)
 CREATE INDEX IF NOT EXISTS rides_driver_idx ON rides (driver_id);
 CREATE INDEX IF NOT EXISTS rides_status_idx ON rides (status);
 
--- Concurrency Safety: A driver can hold at most ONE open ride (offered or in-progress)
-CREATE UNIQUE INDEX IF NOT EXISTS one_open_ride_per_driver
-  ON rides (driver_id)
-  WHERE driver_id IS NOT NULL AND status IN ('requested', 'accepted');
-
 -- Enable Row Level Security (RLS) to lock down public API access
 ALTER TABLE users   ENABLE ROW LEVEL SECURITY;
 ALTER TABLE drivers ENABLE ROW LEVEL SECURITY;

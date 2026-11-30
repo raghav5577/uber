@@ -1,11 +1,11 @@
 const redis = require('../config/redis');
 
 // Publishes real-time push events to Redis channel 'user:<userId>'
-async function notify(userId, title, body, data = {}) {
+async function notify(userId, title, body, data = {}, type = 'RIDE_OFFER') {
   console.log(`[push-notification] -> ${userId}: "${title}" - ${body}`, JSON.stringify(data));
   try {
     const payload = JSON.stringify({
-      type: 'RIDE_OFFER',
+      type,
       title,
       body,
       data,

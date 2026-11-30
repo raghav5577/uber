@@ -12,7 +12,7 @@ import {
   LogOut
 } from 'lucide-react';
 import { FLEET_DRIVERS } from '../constants/fleet';
-import { getDriverPartnerAuth, setActiveFleetDriver, logoutDriverPartner, getDriverCompletedEarnings } from '../services/auth';
+import { getDriverPartnerAuth, setActiveFleetDriver, logoutDriverPartner } from '../services/auth';
 import { fetchDbFleetDrivers } from '../services/api';
 
 export default function DriverAccountPage() {
@@ -22,29 +22,13 @@ export default function DriverAccountPage() {
     partnerAuth.activeDriverId || FLEET_DRIVERS[0].id
   );
 
-  const applyEarningsOverrides = (list) => {
-    return list.map((d) => {
-      const { addedEarnings, addedTrips } = getDriverCompletedEarnings(d.id);
-      if (!addedEarnings && !addedTrips) return d;
-      const baseEarn = parseFloat(String(d.todayEarnings || '0').replace(/[^0-9.]/g, '')) || 0;
-      const baseTrips = parseInt(d.todayTrips || 0, 10) || 0;
-      const baseLifetime = parseInt(d.trips || 0, 10) || 0;
-      return {
-        ...d,
-        todayEarnings: (baseEarn + addedEarnings).toFixed(2),
-        todayTrips: baseTrips + addedTrips,
-        trips: baseLifetime + addedTrips
-      };
-    });
-  };
-
-  const [fleetList, setFleetList] = useState(() => applyEarningsOverrides(FLEET_DRIVERS));
+  const [fleetList, setFleetList] = useState(FLEET_DRIVERS);
 
   useEffect(() => {
     let active = true;
     fetchDbFleetDrivers().then((drivers) => {
       if (active && Array.isArray(drivers) && drivers.length > 0) {
-        setFleetList(applyEarningsOverrides(drivers));
+        setFleetList(drivers);
       }
     });
     return () => { active = false; };
@@ -54,32 +38,6 @@ export default function DriverAccountPage() {
     const handleAuth = () => setPartnerAuth(getDriverPartnerAuth());
     window.addEventListener('uber_driver_changed', handleAuth);
     return () => window.removeEventListener('uber_driver_changed', handleAuth);
-  }, []);
-
-  // Listen for real-time driver trip earnings credits
-  useEffect(() => {
-    const handleEarningsUpdate = (e) => {
-      const { driverId, fare } = e.detail || {};
-      if (!driverId) return;
-      setFleetList((prev) =>
-        prev.map((d) => {
-          if (d.id === driverId) {
-            const currentEarn = parseFloat(String(d.todayEarnings || '0').replace(/[^0-9.]/g, '')) || 0;
-            const currentTrips = parseInt(d.todayTrips || 0, 10) || 0;
-            const currentLifetime = parseInt(d.trips || 0, 10) || 0;
-            return {
-              ...d,
-              todayEarnings: (currentEarn + fare).toFixed(2),
-              todayTrips: currentTrips + 1,
-              trips: currentLifetime + 1
-            };
-          }
-          return d;
-        })
-      );
-    };
-    window.addEventListener('uber_driver_earnings_updated', handleEarningsUpdate);
-    return () => window.removeEventListener('uber_driver_earnings_updated', handleEarningsUpdate);
   }, []);
 
   // Strict RBAC: redirect to Driver Login if not authenticated
