@@ -3,7 +3,6 @@
 A distributed ride-hailing microservices backend simulating the core architecture and ride lifecycle of Uber. Built with Node.js (Express 5), Redis 7 (Geospatial indexing, TTL heartbeats, & atomic locks), PostgreSQL / Supabase (relational ride state machine), and Nginx (edge reverse proxy & load balancer).
 
 ---
-
 ## Architecture Overview
 
 ```
