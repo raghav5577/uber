@@ -6,6 +6,8 @@ A distributed ride-hailing microservices backend simulating the core architectur
 
 ## Architecture Overview
 
+
+
 ```
                                       [ Mobile Apps / Frontend Clients ]
                                                        │
