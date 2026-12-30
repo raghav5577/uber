@@ -9,6 +9,7 @@ async function findNearby(lat,lng,radiusKm){
 async function removeDriver(driverId){
     return driverLocation.removeDriverLocation(driverId);
 }
+//update find and remove functions 
 
 module.exports = {
     updateLocation,
