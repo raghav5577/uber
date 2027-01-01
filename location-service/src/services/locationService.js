@@ -1,3 +1,5 @@
+
+//this file is responsible for handling the location service logic, including updating driver locations, finding nearby drivers, and removing driver locations from the database.
 const driverLocation = require('../models/driverLocation');
 
 async function updateLocation(driverId, lat,lng){
